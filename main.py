@@ -10,6 +10,7 @@ from kivy.uix.button import Button
 from kivy.uix.image import Image
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup
+from kivy.uix.modalview import ModalView
 from kivy.uix.spinner import Spinner, SpinnerOption
 from kivy.uix.dropdown import DropDownException
 from kivy.uix.textinput import TextInput
@@ -55,7 +56,19 @@ CLASSES = ["survivor", "stunner", "healer"]
 QUIET_LAST, QUIET_VOL = 60000, 0.5  # final minute (ms): song volume drops to 50%
 RADAR_EVERY = 30000  # killer position ping interval (ms)
 RADAR_BANDS = [(50, "VERY CLOSE"), (150, "CLOSE"), (400, "NEAR"), (800, "FAR")]  # metres; beyond = VERY FAR
-TRACKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tracks")  # put .ogg files here; lastman.ogg plays at last man standing
+TRACKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tracks")  # put songs here; a file starting with "lastman" plays at last man standing
+AUDIO_EXTS = (".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".3gp", ".mid", ".midi")  # what Android can play
+
+
+def audio_files():
+    """Every playable file in the tracks folder, sorted (any format in AUDIO_EXTS, upper or lower case)."""
+    if not os.path.isdir(TRACKS):
+        return []
+    return sorted(f for f in os.listdir(TRACKS) if f.lower().endswith(AUDIO_EXTS))
+
+
+def default_lastman():
+    return next((f for f in audio_files() if f.startswith("lastman")), "")
 
 
 # ---------- look & feel ----------
@@ -244,7 +257,7 @@ if HAVE_SCAN:
 
 def track_list():
     """(killer themes, last-man themes) found in the tracks folder."""
-    allf = sorted(f for f in os.listdir(TRACKS) if f.endswith(".ogg")) if os.path.isdir(TRACKS) else []
+    allf = audio_files()
     return [f for f in allf if not f.startswith("lastman")], [f for f in allf if f.startswith("lastman")]
 
 
@@ -350,6 +363,10 @@ class TagApp(App):
         self.zone = None  # "outside the play area" warning label
         self.vol = 1.0  # current song volume (0-1), lowered in the last minute
         self.up = False  # MQTT connection is established
+        self._ph = None  # phase last drawn (to spot a round ending)
+        self._prev = self._prev_key = None  # song preview: the playing sound / which selector started it
+        self._prev_btns = {}
+        Window.bind(on_keyboard=self.on_key)  # Android back button
         self.connect()  # connect at launch so Host/Join don't wait for DNS + TCP + handshake
         self.home()
         Clock.schedule_interval(self.tick, 0.05)
@@ -391,7 +408,8 @@ class TagApp(App):
                     # game actions are handled even while the app is in the background (the Kivy
                     # clock is paused there)
                     with self.lock:
-                        self.host_handle(m)
+                        if self.S and self.host:  # we may have just left the room
+                            self.host_handle(m)
                     return
                 Clock.schedule_once(lambda dt: self.on_msg(kind, m))
             except Exception:
@@ -416,6 +434,8 @@ class TagApp(App):
             Clock.schedule_once(lambda dt: self.send(t="ping", t0=ms()), i * 0.3)
 
     def on_msg(self, kind, m):
+        if not self.code:  # we already left the room: ignore stragglers
+            return
         if kind == "state":
             if not self.host:  # the host's own state object is authoritative; never replace it
                 self.S = m
@@ -431,6 +451,8 @@ class TagApp(App):
             return self.render()
         if m.get("t") == "kpos":
             return self.on_kpos(m)
+        if m.get("t") == "closed":  # the host left, so the room is gone
+            return self.room_closed()
         if m.get("to") != self.me:
             return
         if m["t"] == "pong":
@@ -557,6 +579,8 @@ class TagApp(App):
             pl.setdefault(i, {"n": m["n"], "cls": "survivor", "role": "surv", "down": 0, "used": 0, "lm": None})
         elif not p:
             return
+        elif t == "leave":
+            self.drop(i)
         elif t == "cls" and S["phase"] == "lobby":
             p["cls"] = m["cls"]
         elif t == "trk" and S["phase"] == "lobby":
@@ -604,7 +628,28 @@ class TagApp(App):
             S["lm_at"] = ms() + 3000  # everyone starts the track at this host-clock time
         S["lm"] = lm
         if not alive:
-            S["phase"], S["win"] = "over", "killer"
+            self.end_round("killer")
+
+    def end_round(self, win):
+        """Round over: everybody goes back to the room screen (lobby), keeping their class and the play area."""
+        S = self.S
+        S.update(phase="lobby", last=win, lm=False, lm_at=0, sreq=None, stun={"until": 0}, start=0, rel=0, end=0)
+        self.toks.clear()
+        for p in S["players"].values():
+            p.update(role="surv", down=0, used=0)
+
+    def drop(self, i):
+        """A player left the room."""
+        S = self.S
+        p = S["players"].pop(i, None)
+        self.toks.pop(i, None)
+        if (S.get("sreq") or {}).get("by") == i:
+            S["sreq"] = None
+        if p and S["phase"] == "play":
+            if p["role"] == "killer":
+                self.end_round("survivors")
+            else:
+                self.check()
 
     def start(self, *a):
         with self.lock:
@@ -618,7 +663,7 @@ class TagApp(App):
                 with self.lock:
                     S = self.S
                     if S and S["phase"] == "play" and ms() > S["end"]:
-                        S["phase"], S["win"] = "over", "survivors"
+                        self.end_round("survivors")
                         self.pub_state()
             except Exception:
                 print(traceback.format_exc(), flush=True)
@@ -628,11 +673,11 @@ class TagApp(App):
         if len(S["players"]) < 2:
             return
         k = random.choice(list(S["players"]))
-        S["lm_track"] = S["players"][k].get("lm") or "lastman.ogg"
+        S["lm_track"] = S["players"][k].get("lm") or default_lastman()
         for i, p in S["players"].items():
             p["role"] = "killer" if i == k else "surv"
         t = ms() + 4000
-        S.update(phase="play", start=t, rel=t + 20000, end=t + 900000)
+        S.update(phase="play", last=None, start=t, rel=t + 20000, end=t + 900000)
         self.check()
         self.pub_state()
 
@@ -640,6 +685,7 @@ class TagApp(App):
     def msg(self, text):
         self.root.clear_widgets()
         self.root.add_widget(L(text, 20, MUTED, align="center", fill=True))
+        self.root.add_widget(B("Back", self.leave_room, kind="secondary"))
 
     def home(self):
         r = self.root
@@ -647,6 +693,7 @@ class TagApp(App):
         nbox = field("Your name")
         cbox = field("Room code", input_filter=lambda t, u: "".join(c for c in t.upper() if c.isalpha()))
         self.nm, self.cd = nbox.ti, cbox.ti
+        nbox.ti.text = getattr(self, "pname", "")  # remember the name after leaving a room
         for w in (Widget(), L("TAG", 72, bold=True, align="center"),
                   L("Killer vs survivors, in real life.", 15, MUTED, align="center"), Widget(),
                   nbox, B("Host a room", self.do_host),
@@ -690,7 +737,8 @@ class TagApp(App):
 
     def render(self):
         with self.lock:
-            self._render()
+            if self.S:
+                self._render()
 
     def _render(self):
         if self.vmic != "off":  # a rebuilt screen has fresh, un-pressed buttons: never leave the mic live
@@ -700,24 +748,33 @@ class TagApp(App):
         r.clear_widgets()
         self.timer = self.status = self.rad = self.kinfo = self.zone = None
         me = S["players"].get(self.me)
+        if self._ph == "play" and S["phase"] != "play":  # round ended: close map/scanner popups
+            for w in Window.children[:]:
+                if isinstance(w, ModalView):
+                    w.dismiss()
+        self._ph = S["phase"]
+        if S["phase"] != "lobby":
+            self.stop_preview()
         if not me:
             return self.msg("Joining...")
         if not me["down"]:
             self.tok = None
         if S["phase"] == "lobby":
             self.lobby(S, me)
-        elif S["phase"] == "play":
-            self.play(S, me)
         else:
-            killer = S["win"] == "killer"
-            for w in (Widget(), L("Killer wins" if killer else "Survivors win", 44, RED_T if killer else GREEN,
-                                  bold=True, align="center"),
-                      L("Every survivor was caught." if killer else "Time ran out with survivors still free.",
-                        15, MUTED, align="center"), Widget()):
-                r.add_widget(w)
+            self.play(S, me)
+
+    def topbar(self, title="", color=None):
+        """Slim top row: Leave room on the left, a small label on the right."""
+        bar = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(8))
+        bar.add_widget(B("Leave room", self.ask_leave, kind="secondary", size_hint_x=None, width=dp(130),
+                         height=dp(40)))
+        bar.add_widget(L(title, 12, color, bold=True, align="right", fill=True))
+        return bar
 
     def lobby(self, S, me):
         r = self.root
+        r.add_widget(self.topbar())
         for w in (L("ROOM CODE", 12, MUTED, bold=True, align="center"), L(self.code, 56, bold=True, align="center"),
                   L("Friends join with this code", 14, MUTED, align="center")):
             r.add_widget(w)
@@ -726,6 +783,16 @@ class TagApp(App):
         col.bind(minimum_height=col.setter("height"))
         sv.add_widget(col)
         r.add_widget(sv)
+        last = S.get("last")
+        if last:  # the round that just ended
+            killer = last == "killer"
+            res = Card(padding=[dp(16), dp(12)])
+            res.add_widget(cap("Last round"))
+            res.add_widget(L("Killer wins" if killer else "Survivors win", 26, RED_T if killer else GREEN,
+                             bold=True, align="center"))
+            res.add_widget(L("Every survivor was caught." if killer else "Time ran out, or the killer left.",
+                             14, MUTED, align="center"))
+            col.add_widget(res)
         col.add_widget(cap("Your class"))
         pick = SafeSpinner(text=me["cls"], values=CLASSES)
         pick.bind(text=lambda i, v: self.send(t="cls", cls=v))
@@ -739,22 +806,24 @@ class TagApp(App):
             row.add_widget(L(p["cls"], 14, CLASS_COL.get(p["cls"], MUTED), bold=True, align="right",
                              fill=True, size_hint_x=.5))
             col.add_widget(row)
-        allf = sorted(f for f in os.listdir(TRACKS) if f.endswith(".ogg")) if os.path.isdir(TRACKS) else []
+        allf = audio_files()
         files = [f for f in allf if not f.startswith("lastman")]
         lms = [f for f in allf if f.startswith("lastman")]
         self.track = self.track or (files[0] if files else None)
         if files:
             col.add_widget(cap("Killer theme"))
             ts = SafeSpinner(text=self.track, values=files)
-            ts.bind(text=lambda i, v: setattr(self, "track", v))
+            ts.bind(text=lambda i, v: (self.stop_preview(), setattr(self, "track", v)))
             col.add_widget(ts)
+            col.add_widget(self.preview_btn("killer", ts))
             col.add_widget(L("Plays for you only if you are the killer.", 14, MUTED))
         if lms:
             col.add_widget(cap("Last-man theme"))
             self.lm = self.lm if self.lm in lms else lms[0]
             ls = SafeSpinner(text=self.lm, values=lms)
-            ls.bind(text=lambda i, v: (setattr(self, "lm", v), self.send(t="trk", lm=v)))
+            ls.bind(text=lambda i, v: (self.stop_preview(), setattr(self, "lm", v), self.send(t="trk", lm=v)))
             col.add_widget(ls)
+            col.add_widget(self.preview_btn("lm", ls))
             col.add_widget(L("The killer's pick plays for everyone.", 14, MUTED))
             if not self._lm_sent:
                 self._lm_sent = 1
@@ -775,8 +844,7 @@ class TagApp(App):
     def play(self, S, me):
         r = self.root
         killer = me["role"] == "killer"
-        r.add_widget(L("YOU ARE THE KILLER" if killer else "SURVIVOR", 12, RED_T if killer else GREEN,
-                       bold=True, align="center"))
+        r.add_widget(self.topbar("YOU ARE THE KILLER" if killer else "SURVIVOR", RED_T if killer else GREEN))
         self.timer = L("", 72, bold=True, align="center")
         r.add_widget(self.timer)
         chip = Card(padding=[dp(16), dp(12)])
@@ -840,6 +908,119 @@ class TagApp(App):
             r.add_widget(B("Map", self.open_map, kind="secondary"))
             r.add_widget(B("I'm caught",lambda *a: self.send(t="down"), height=dp(72)))
 
+    # ---------- song preview ----------
+    def preview_btn(self, key, spinner):
+        b = B("Stop preview" if self._prev_key == key else "Preview song",
+              lambda b: self.toggle_preview(key, spinner.text), kind="secondary", height=dp(44))
+        self._prev_btns[key] = b
+        return b
+
+    def toggle_preview(self, key, name):
+        was = self._prev_key
+        self.stop_preview()
+        if was == key:  # the button doubles as Stop
+            return
+        path = os.path.join(TRACKS, name)
+        snd = SoundLoader.load(path) if os.path.isfile(path) else None
+        btn = self._prev_btns.get(key)
+        if not snd:
+            if btn:
+                btn.text = "Can't play this file"
+            return
+        snd.loop, snd.volume = False, 1.0
+        snd.bind(on_stop=lambda *a: Clock.schedule_once(lambda dt: self._prev_ended(snd)))
+        self._prev, self._prev_key = snd, key
+        if btn:
+            btn.text = "Stop preview"
+        snd.play()
+
+    def _prev_ended(self, snd):  # the song finished by itself
+        if self._prev is snd:
+            self.stop_preview()
+
+    def stop_preview(self):
+        snd, self._prev, self._prev_key = self._prev, None, None
+        if snd:
+            try:
+                snd.stop()
+                snd.unload()
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+        for b in self._prev_btns.values():
+            b.text = "Preview song"
+
+    # ---------- leaving ----------
+    def on_key(self, win, key, *a):
+        """Android back button: close a popup, otherwise leave the room (never quits the app from a room)."""
+        if key != 27:
+            return False
+        if any(isinstance(w, ModalView) for w in win.children):
+            return False  # the popup's own handler closes it
+        if self.code:
+            self.ask_leave()
+            return True
+        return False
+
+    def ask_leave(self, *a):
+        S = self.S
+        if not (self.host or (S and S["phase"] == "play")):
+            return self.leave_room()
+        if getattr(self, "_leave_pop", None) and self._leave_pop in Window.children:
+            return
+        box = BoxLayout(orientation="vertical", spacing=dp(10), padding=[dp(6), dp(10), dp(6), dp(6)])
+        pop = self._leave_pop = popup("Leave room?", box, size_hint=(.9, None), height=dp(290))
+        box.add_widget(L("You are the host - leaving closes the room for everyone." if self.host
+                         else "The round is still running. Leave anyway?", 15, MUTED, align="center"))
+        box.add_widget(B("Leave room", lambda b: (pop.dismiss(), self.leave_room())))
+        box.add_widget(B("Back", lambda b: pop.dismiss(), kind="secondary"))
+        pop.open()
+
+    def leave_room(self, *a):
+        with self.lock:
+            code = self.code
+            if not code:
+                return
+            try:
+                if self.host:  # tell everyone, then wipe the retained room state
+                    self.c.publish(PFX + code + "/m", json.dumps({"t": "closed"}), qos=1)
+                    self.c.publish(PFX + code + "/state", b"", qos=1, retain=True)
+                else:
+                    self.send(t="leave")
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+            self._reset_room()
+        self.home()
+
+    def room_closed(self):
+        with self.lock:
+            self._reset_room()
+        self.home()
+        self.cd.hint_text, self.cd.hint_text_color = "The host closed the room", AMBER
+
+    def _reset_room(self):
+        """Forget the current room (the caller then shows the home screen)."""
+        Clock.unschedule(self.join_timeout)
+        self.stop_preview()
+        with self.lock:
+            try:
+                self.c.unsubscribe([PFX + self.code + t for t in ("/state", "/m", "/h")])
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+            self.host = False
+            self.S = self.me = self.code = self.tok = self._last = self._ph = None
+            self.best, self.off, self._lm_sent = 1e9, 0, 0
+            self.kpos, self._kp_t = None, 0
+            self.toks = {}
+            self.held = self._pending = False
+            if self.vmic != "off":
+                self.vmic = "off"
+                self.write_ctl()
+        for w in Window.children[:]:  # close any map / scanner popup
+            if isinstance(w, ModalView):
+                w.dismiss()
+        self.audio(None)
+        self.sync_service()
+
     def set_status(self, text):
         if self.status and self.status.text != text:
             self.status.text = text
@@ -902,7 +1083,7 @@ class TagApp(App):
         row = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(8))
         row.add_widget(tbtn)
         row.add_widget(B("Type code", lambda b: (pop.dismiss(), self.type_code()), kind="secondary"))
-        row.add_widget(B("Cancel", lambda b: pop.dismiss(), kind="secondary"))
+        row.add_widget(B("Back", lambda b: pop.dismiss(), kind="secondary"))
         box = BoxLayout(orientation="vertical", spacing=dp(8))
         box.add_widget(pv)
         box.add_widget(row)
@@ -918,7 +1099,7 @@ class TagApp(App):
         box = BoxLayout(orientation="vertical", spacing=dp(10), padding=[dp(6), dp(10), dp(6), dp(6)])
         pop = popup("Revive code", box, size_hint=(.9, None), height=dp(270))
         for w in (L(note or "Type the downed player's 4-digit code.", 15, MUTED, align="center"), tbox,
-                  B("Cancel", lambda b: pop.dismiss(), kind="secondary")):
+                  B("Back", lambda b: pop.dismiss(), kind="secondary")):
             box.add_widget(w)
         ti.bind(text=lambda i, v: len(v) == 4 and (self.revive(v), pop.dismiss()))
         ti.bind(on_text_validate=lambda i: (self.revive(i.text), pop.dismiss()))
@@ -930,7 +1111,7 @@ class TagApp(App):
         box = BoxLayout(orientation="vertical", spacing=dp(10), padding=dp(10))
         pop = popup("Map unavailable", box, size_hint=(.9, None), height=dp(220))
         box.add_widget(L("This build does not include the map module.\n%s" % MAP_ERR[:150], 14, MUTED, align="center"))
-        box.add_widget(B("OK", lambda b: pop.dismiss(), kind="secondary"))
+        box.add_widget(B("Back", lambda b: pop.dismiss(), kind="secondary"))
         pop.open()
 
     def set_ring(self, mv, area):
@@ -963,7 +1144,7 @@ class TagApp(App):
         info = L("Checking map tiles...", 12, MUTED, align="center")
         tile_probe(lambda m: setattr(info, "text", m))
         box.add_widget(info)
-        box.add_widget(B("Close", lambda b: pop.dismiss(), kind="secondary"))
+        box.add_widget(B("Back", lambda b: pop.dismiss(), kind="secondary"))
         pop = popup("Map", box, size_hint=(.96, .9))
         st = {"m": None, "f": None}
 
@@ -1012,7 +1193,7 @@ class TagApp(App):
         row = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(8))
         row.add_widget(B("Save", save, kind="good"))
         row.add_widget(B("Clear", clear, kind="secondary"))
-        row.add_widget(B("Cancel", lambda b: pop.dismiss(), kind="secondary"))
+        row.add_widget(B("Back", lambda b: pop.dismiss(), kind="secondary"))
         box = BoxLayout(orientation="vertical", spacing=dp(8))
         info = L("Checking map tiles...", 12, MUTED, align="center")
         tile_probe(lambda m: setattr(info, "text", m))
@@ -1138,16 +1319,16 @@ class TagApp(App):
         self.cur = key
         if key:
             if key == "lastman":
-                name = self.S.get("lm_track") or "lastman.ogg"
-                if not os.path.exists(os.path.join(TRACKS, name)):
-                    name = "lastman.ogg"
+                name = self.S.get("lm_track") or ""
+                if not name or not os.path.exists(os.path.join(TRACKS, name)):
+                    name = default_lastman()
             else:
                 files = track_list()[0]
                 name = self.track or (files[0] if files else "")  # fall back to the first track found
             path = os.path.join(TRACKS, name)
             s = None
             if not name or not os.path.isfile(path):
-                self.music_err = "no .ogg file in the tracks folder" if not name else "missing file " + name
+                self.music_err = "no music file in the tracks folder" if not name else "missing file " + name
             else:
                 s = self.snd.get(path) or SoundLoader.load(path)
                 self.music_err = "" if s else "could not load " + name
