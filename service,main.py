@@ -1,0 +1,371 @@
+"""TAG background service (python-for-android foreground service).
+
+Keeps the game alive while the screen is locked:
+  * plays the killer / last-man song (Android MediaPlayer, so it doesn't depend on the Kivy clock)
+  * shows a live countdown + your status in the notification (readable on the lock screen)
+It listens to the same MQTT room state as the app and stops itself when the game ends.
+"""
+import audioop, collections, json, os, threading, time, traceback
+from math import ceil
+import paho.mqtt.client as mqtt
+from jnius import autoclass
+
+BROKER, PFX = "broker.hivemq.com", "dbdtag/"
+CHANNEL = "tag_game"
+QUIET_LAST, QUIET_VOL = 60000, 0.5  # final minute: song at 50% (keep in sync with main.py)
+
+
+def ms():
+    return time.time() * 1000
+
+
+arg = json.loads(os.environ.get("PYTHON_SERVICE_ARGUMENT") or "{}")
+CODE, ME, OFF, TRACKS = arg["code"], arg["me"], arg.get("off", 0), arg["tracks"]
+KILLER_TRACK = arg.get("track") or ""
+CTL = arg.get("ctl")  # small JSON file the app writes with the voice settings (mic mode, hear on/off)
+
+PythonService = autoclass("org.kivy.android.PythonService")
+svc = PythonService.mService
+SDK = autoclass("android.os.Build$VERSION").SDK_INT
+Context = autoclass("android.content.Context")
+NotificationBuilder = autoclass("android.app.Notification$Builder")
+MediaPlayer = autoclass("android.media.MediaPlayer")
+
+
+def log(*a):
+    print("[tagsvc]", *a, flush=True)
+
+
+# ---------- notification ----------
+def make_channel():
+    if SDK >= 26:
+        NotificationChannel = autoclass("android.app.NotificationChannel")
+        nm = svc.getSystemService(Context.NOTIFICATION_SERVICE)
+        nm.createNotificationChannel(NotificationChannel(CHANNEL, "Game status", 2))  # 2 = IMPORTANCE_LOW (silent)
+
+
+def notify(title, text, end_local_ms=None):
+    """(Re)post the foreground notification. end_local_ms: phone-clock time the game ends (live countdown)."""
+    try:
+        b = NotificationBuilder(svc, CHANNEL) if SDK >= 26 else NotificationBuilder(svc)
+        b.setContentTitle(title)
+        b.setContentText(text)
+        b.setSmallIcon(svc.getApplicationInfo().icon)
+        b.setOngoing(True)
+        b.setOnlyAlertOnce(True)
+        b.setVisibility(1)  # VISIBILITY_PUBLIC: show on the lock screen
+        if end_local_ms and SDK >= 24:
+            b.setShowWhen(True)
+            b.setUsesChronometer(True)
+            b.setChronometerCountDown(True)
+            b.setWhen(int(end_local_ms))
+        else:
+            b.setShowWhen(False)
+        svc.startForeground(1, b.build())  # same id as the service's own notification, so it replaces it
+    except Exception:
+        log(traceback.format_exc())
+
+
+# ---------- audio ----------
+mp = None
+cur = None
+
+
+def stop_audio():
+    global mp, cur
+    if mp is not None:
+        try:
+            mp.stop()
+            mp.release()
+        except Exception:
+            pass
+    mp, cur = None, None
+
+
+def play(key, path, vol):
+    global mp, cur
+    stop_audio()
+    try:
+        mp = MediaPlayer()
+        mp.setDataSource(path)
+        mp.setLooping(True)
+        mp.setWakeMode(svc, 1)  # PARTIAL_WAKE_LOCK: keep playing with the screen off
+        mp.prepare()
+        mp.setVolume(vol, vol)
+        mp.start()
+        cur = key
+    except Exception:
+        log("could not play", path, traceback.format_exc())
+        mp, cur = None, key  # remember the key so we don't retry every second
+
+
+def track_path(key, S):
+    if key == "lastman":
+        name = S.get("lm_track") or "lastman.ogg"
+        if not os.path.exists(os.path.join(TRACKS, name)):
+            name = "lastman.ogg"
+    else:
+        name = KILLER_TRACK
+        if not name and os.path.isdir(TRACKS):
+            files = sorted(f for f in os.listdir(TRACKS) if f.endswith(".ogg") and not f.startswith("lastman"))
+            name = files[0] if files else ""
+    return os.path.join(TRACKS, name) if name else None
+
+
+# ---------- game state (same MQTT room as the app) ----------
+st = {"S": None}
+
+
+def on_connect(c, u, f, rc, p):
+    # state (retained, arrives immediately) + the two voice channels: /va = everyone, /vt = survivors only
+    c.subscribe([(PFX + CODE + "/state", 1), (PFX + CODE + "/va", 0), (PFX + CODE + "/vt", 0)])
+
+
+def on_message(c, u, msg):
+    try:
+        if msg.topic.endswith("/state"):
+            st["S"] = json.loads(msg.payload)
+        elif msg.topic.endswith("/va") or msg.topic.endswith("/vt"):
+            voice_in(msg.topic[-2:], msg.payload)
+    except Exception:
+        log(traceback.format_exc())
+
+
+# ---------- voice chat ----------
+# 8 kHz 16-bit mono, sent as 100 ms packets compressed to 8-bit mu-law (~8 KB/s while talking).
+# Push-to-talk: packets are only sent while the Talk button is held. QoS 0 for low latency.
+RATE, CHUNK_BYTES = 8000, 1600
+ctl = {"mic": "off", "hear": True}
+vlock = threading.Lock()
+jit, seen, playing = {}, {}, set()  # per-speaker jitter queues, last-heard times, speakers being played
+alive = True
+client = None
+ME_B = ME.encode("ascii", "ignore")[:3].ljust(3, b"_")
+_ctl_mtime = [0]
+
+
+def read_ctl():
+    if not CTL:
+        return
+    try:
+        m = os.path.getmtime(CTL)
+        if m != _ctl_mtime[0]:
+            _ctl_mtime[0] = m
+            with open(CTL) as f:
+                d = json.load(f)
+            ctl["mic"], ctl["hear"] = d.get("mic", "off"), bool(d.get("hear", True))
+    except Exception:
+        pass
+
+
+def my_state():
+    S = st["S"]
+    me = S["players"].get(ME) if S else None
+    return S, me
+
+
+def voice_in(kind, data):
+    """A voice packet arrived: 3 bytes sender id + mu-law audio. Queue it for the playback thread."""
+    if len(data) < 10 or not ctl["hear"]:
+        return
+    S, me = my_state()
+    if not me or S["phase"] != "play":
+        return
+    if kind == "vt" and me["role"] != "surv":  # the killer never hears the survivors-only channel
+        return
+    sid = bytes(data[:3]).decode("ascii", "ignore")
+    if sid == ME:
+        return
+    pcm = audioop.ulaw2lin(bytes(data[3:]), 2)
+    with vlock:
+        q = jit.setdefault(sid, collections.deque())
+        q.append(pcm)
+        while len(q) > 6:  # cap the delay at ~600 ms: drop the oldest audio instead of lagging
+            q.popleft()
+        seen[sid] = time.time()
+
+
+def capture_loop():
+    AudioRecord = autoclass("android.media.AudioRecord")
+    rec = None
+    buf = bytearray(CHUNK_BYTES)
+    noise, hang, last_on = 250.0, 0, 0.0
+    while alive:
+        read_ctl()
+        S, me = my_state()
+        mic = ctl["mic"]
+        on = bool(me) and S["phase"] == "play" and mic in ("all", "team") and (mic == "all" or me["role"] == "surv")
+        if on:
+            last_on = time.time()
+        else:
+            if rec is None:
+                time.sleep(0.1)  # idle: poll the Talk button state ten times a second
+                continue
+            if time.time() - last_on > 10:  # not talking for a while: release the mic (indicator goes away)
+                try:
+                    rec.stop()
+                    rec.release()
+                except Exception:
+                    pass
+                rec = None
+                continue
+            rec.read(buf, 0, CHUNK_BYTES)  # keep the mic warm for 10 s and throw the audio away,
+            continue                       # so the next press starts instantly with no clipped first word
+        if rec is None:
+            try:
+                size = max(AudioRecord.getMinBufferSize(RATE, 16, 2), CHUNK_BYTES * 4)
+                rec = AudioRecord(7, RATE, 16, 2, size)  # 7 = VOICE_COMMUNICATION (echo/noise processing)
+                rec.startRecording()
+            except Exception:
+                log("mic failed", traceback.format_exc())
+                rec = None
+                time.sleep(2)
+                continue
+        n = rec.read(buf, 0, CHUNK_BYTES)
+        if n <= 0:
+            time.sleep(0.05)
+            continue
+        pcm = bytes(buf[:n])  # push-to-talk: everything is sent while the Talk button is held
+        try:
+            client.publish(PFX + CODE + ("/vt" if mic == "team" else "/va"),
+                           ME_B + audioop.lin2ulaw(pcm, 2), qos=0)
+        except Exception:
+            pass
+    if rec is not None:
+        try:
+            rec.stop()
+            rec.release()
+        except Exception:
+            pass
+
+
+def playback_loop():
+    AudioTrack = autoclass("android.media.AudioTrack")
+    track = None
+    while alive:
+        chunks = []
+        with vlock:
+            for sid in list(jit):
+                q = jit[sid]
+                if time.time() - seen.get(sid, 0) > 5 and not q:  # speaker went quiet: forget them
+                    del jit[sid]
+                    playing.discard(sid)
+                    continue
+                if sid not in playing:
+                    if len(q) < 2:  # wait for a small cushion before starting a burst (smooths network jitter)
+                        continue
+                    playing.add(sid)
+                if q:
+                    chunks.append(q.popleft())
+                else:
+                    playing.discard(sid)
+        if not chunks:
+            time.sleep(0.03)
+            continue
+        n = min(len(c) for c in chunks)
+        mixed = chunks[0][:n]
+        for c in chunks[1:]:
+            mixed = audioop.add(mixed, c[:n], 2)  # several people talking at once: sum them
+        try:
+            if track is None:
+                size = max(AudioTrack.getMinBufferSize(RATE, 4, 2), CHUNK_BYTES * 3)
+                track = AudioTrack(3, RATE, 4, 2, size, 1)  # STREAM_MUSIC, mono, 16-bit, MODE_STREAM
+                track.play()
+            track.write(bytearray(mixed), 0, len(mixed))  # blocks until buffered: this paces playback
+        except Exception:
+            log("playback failed", traceback.format_exc())
+            track = None
+            time.sleep(1)
+    if track is not None:
+        try:
+            track.stop()
+            track.release()
+        except Exception:
+            pass
+
+
+def status_of(S, me, h):
+    killer = me["role"] == "killer"
+    if h < S["start"]:
+        return "GET READY %d" % ceil((S["start"] - h) / 1000)
+    if killer:
+        if h < S["rel"]:
+            return "RELEASE IN %d" % ceil((S["rel"] - h) / 1000)
+        if h < S["stun"]["until"]:
+            return "STUNNED %d" % ceil((S["stun"]["until"] - h) / 1000)
+        return "HUNT"
+    return "DOWN - show your QR to a healer" if me["down"] else ("RUN" if h < S["rel"] else "SURVIVE")
+
+
+def main():
+    make_channel()
+    notify("TAG", "Connecting...")
+    try:  # keep the CPU awake so the loop keeps running with the screen off
+        wl = svc.getSystemService(Context.POWER_SERVICE).newWakeLock(1, "tag:game")
+        wl.acquire()
+    except Exception:
+        log("no wake lock", traceback.format_exc())
+
+    c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    c.on_connect, c.on_message = on_connect, on_message
+    c.connect_async(BROKER, 1883, keepalive=30)
+    c.loop_start()
+    global client, alive
+    client = c
+    threading.Thread(target=capture_loop, daemon=True).start()
+    threading.Thread(target=playback_loop, daemon=True).start()
+
+    last = None
+    while True:
+        time.sleep(1)
+        S = st["S"]
+        if not S:
+            continue
+        if S["phase"] == "over":
+            win = "Killer wins" if S.get("win") == "killer" else "Survivors win"
+            stop_audio()
+            notify("TAG - game over", win)
+            time.sleep(4)
+            break
+        me = S["players"].get(ME)
+        if S["phase"] != "play" or not me:
+            continue
+        h = ms() + OFF
+        killer = me["role"] == "killer"
+        title = "TAG - " + ("you are the KILLER" if killer else "Survivor")
+        text = status_of(S, me, h)
+        if (title, text) != last:  # the countdown ticks by itself; only repost when the status changes
+            last = (title, text)
+            notify(title, text, S["end"] - OFF)
+
+        key = "lastman" if (S.get("lm") and h >= S["lm_at"]) else ("killer" if killer and h >= S["rel"] else None)
+        vol = QUIET_VOL if S["end"] - h < QUIET_LAST else 1.0
+        if key != cur:
+            stop_audio()
+            if key:
+                path = track_path(key, S)
+                if path and os.path.isfile(path):
+                    play(key, path, vol)
+                else:
+                    log("track missing for", key, path)
+                    cur = key
+        elif mp is not None:
+            try:
+                mp.setVolume(vol, vol)
+            except Exception:
+                pass
+
+    alive = False
+    c.loop_stop()
+    stop_audio()
+    try:
+        svc.stopForeground(True)
+        svc.stopSelf()
+    except Exception:
+        pass
+
+
+try:
+    main()
+except Exception:
+    log(traceback.format_exc())

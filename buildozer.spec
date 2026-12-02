@@ -10,7 +10,7 @@ source.include_exts = py,ogg,png
 requirements = python3==3.11.5,hostpython3==3.11.5,kivy==2.2.1,paho-mqtt==2.1.0,qrcode,pillow,plyer,pyjnius,android,kivy_garden.mapview,requests,urllib3,idna,charset-normalizer,certifi
 # QR *scanning* is off for now (zbarcam is hard to package); add ,kivy_garden.zbarcam back to try it
 # (and add CAMERA to the permissions below)
-android.permissions = INTERNET,VIBRATE,WAKE_LOCK,ACCESS_FINE_LOCATION,ACCESS_COARSE_LOCATION,POST_NOTIFICATIONS,FOREGROUND_SERVICE
+android.permissions = INTERNET,VIBRATE,WAKE_LOCK,ACCESS_FINE_LOCATION,ACCESS_COARSE_LOCATION,POST_NOTIFICATIONS,FOREGROUND_SERVICE,RECORD_AUDIO,MODIFY_AUDIO_SETTINGS
 # background service: keeps the music + notification timer going with the screen locked (service/main.py)
 services = tagsvc:service/main.py:foreground
 orientation = portrait

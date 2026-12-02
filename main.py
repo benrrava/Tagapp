@@ -313,6 +313,8 @@ class TagApp(App):
         self.kpos = None  # latest killer-distance reading (survivors)
         self._kp_t = 0  # when the killer last sent a ping
         self.rad = self.kinfo = None
+        self.vmic, self.vhear = "off", True  # voice chat: push-to-talk channel (off/team/all), hear others
+        self.held = self._pending = False  # a Talk button is held down / a screen rebuild is waiting
         self.svc = None  # background service (music + notification timer) while a game is running
         self.music_err = ""  # why the song isn't playing (shown on the killer's screen)
         self.zone = None  # "outside the play area" warning label
@@ -393,6 +395,9 @@ class TagApp(App):
             if key == self._last:  # nothing changed: don't rebuild the screen under the user's finger
                 return
             self._last = key
+            if self.held:  # don't destroy the Talk button while it is being held
+                self._pending = True
+                return
             return self.render()
         if m.get("t") == "kpos":
             return self.on_kpos(m)
@@ -418,6 +423,7 @@ class TagApp(App):
         except ImportError:  # not on Android
             return self._gps_begin()
         wanted = [Permission.ACCESS_FINE_LOCATION, Permission.ACCESS_COARSE_LOCATION, Permission.CAMERA,
+                  Permission.RECORD_AUDIO,
                   getattr(Permission, "POST_NOTIFICATIONS", "android.permission.POST_NOTIFICATIONS")]
 
         def done(perms, grants):
@@ -657,6 +663,9 @@ class TagApp(App):
             self._render()
 
     def _render(self):
+        if self.vmic != "off":  # a rebuilt screen has fresh, un-pressed buttons: never leave the mic live
+            self.vmic, self.held, self._pending = "off", False, False
+            self.write_ctl()
         S, r = self.S, self.root
         r.clear_widgets()
         self.timer = self.status = self.rad = self.kinfo = self.zone = None
@@ -746,6 +755,8 @@ class TagApp(App):
         r.add_widget(chip)
         self.zone = L("", 14, AMBER, bold=True, align="center")
         r.add_widget(self.zone)
+        if self.svc:  # voice chat runs inside the background service
+            r.add_widget(self.voice_row(killer))
         if killer:
             self.kinfo = L("", 14, MUTED, align="center")
             r.add_widget(self.kinfo)
@@ -993,9 +1004,12 @@ class TagApp(App):
             except ImportError:  # not on Android: the app plays the music itself
                 return
             try:
+                self.vmic = "off"  # every game starts with the mic off
+                self.write_ctl()
                 svc = AndroidService("TAG", "Game running")
                 svc.start(json.dumps({"code": self.code, "me": self.me, "off": self.off,
-                                      "track": self.track or "", "tracks": TRACKS}))
+                                      "track": self.track or "", "tracks": TRACKS,
+                                      "ctl": os.path.join(self.user_data_dir, "voice.json")}))
                 self.svc = svc
             except Exception:  # service not in this build: fall back to in-app audio
                 print(traceback.format_exc(), flush=True)
@@ -1005,6 +1019,43 @@ class TagApp(App):
             except Exception:
                 print(traceback.format_exc(), flush=True)
             self.svc = None
+
+    def write_ctl(self):
+        """Tell the background service the voice settings (it reads this small file)."""
+        try:
+            p = os.path.join(self.user_data_dir, "voice.json")
+            with open(p + ".tmp", "w") as f:
+                json.dump({"mic": self.vmic, "hear": self.vhear}, f)
+            os.replace(p + ".tmp", p)
+        except Exception:
+            print(traceback.format_exc(), flush=True)
+
+    def voice_row(self, killer):
+        """Hold-to-talk buttons (TEAM = survivors only, ALL = everyone) and a Hear on/off toggle."""
+        def hear(b):
+            self.vhear = not self.vhear
+            self.write_ctl()
+            self.render()
+        row = BoxLayout(size_hint_y=None, height=dp(64), spacing=dp(8))
+        for mode, text in ([("all", "Talk: ALL")] if killer else [("team", "Talk: TEAM"), ("all", "Talk: ALL")]):
+            b = Btn(text, "primary", height=dp(64))
+            # the mic is live only while the button is physically held down
+            b.bind(state=lambda i, st, m=mode: self.ptt(m if st == "down" else "off"))
+            row.add_widget(b)
+        row.add_widget(B("Hear: ON" if self.vhear else "Hear: OFF", hear,
+                         kind="good" if self.vhear else "secondary", height=dp(64)))
+        return row
+
+    def ptt(self, mode):
+        """Push-to-talk: 'off' / 'team' / 'all'. While held, screen rebuilds are postponed so the button survives."""
+        if mode == self.vmic:
+            return
+        self.vmic = mode
+        self.held = mode != "off"
+        self.write_ctl()
+        if not self.held and self._pending:
+            self._pending = False
+            Clock.schedule_once(lambda dt: self.render())
 
     def audio(self, key):
         if self.svc:
