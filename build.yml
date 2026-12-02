@@ -1,0 +1,93 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:        # lets you press "Run workflow" from the Actions tab
+
+permissions:
+  contents: write           # needed to publish the APK as a release
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"   # newer CMake rejects old recipe CMakeLists
+      USE_CCACHE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the project folder (the one containing buildozer.spec)
+        id: proj
+        run: |
+          SPEC=$(find . -name buildozer.spec -not -path './.git/*' | head -1)
+          if [ -z "$SPEC" ]; then
+            echo "::error::buildozer.spec not found. Upload main.py and buildozer.spec to the repo."
+            exit 1
+          fi
+          echo "dir=$(dirname "$SPEC")" >> "$GITHUB_OUTPUT"
+
+      - name: Check for music tracks
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          if ls tracks/*.ogg >/dev/null 2>&1; then
+            ls tracks/*.ogg
+          else
+            echo "::warning::No .ogg files in tracks/ - the APK will build but have no music. Upload lastman.ogg and your killer themes to tracks/."
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git zip unzip autoconf automake libtool pkg-config \
+            zlib1g-dev libncurses-dev cmake libffi-dev libssl-dev \
+            ccache ninja-build build-essential patch
+
+      - name: Install Buildozer
+        run: pip install --upgrade pip buildozer "cython<3"
+
+      - name: Cache Android SDK/NDK and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            ${{ steps.proj.outputs.dir }}/.buildozer
+            ~/.ccache
+          key: buildozer-${{ runner.os }}-${{ hashFiles('**/buildozer.spec') }}
+          restore-keys: buildozer-${{ runner.os }}-
+
+      - name: Build debug APK
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          # Retry once: first runs sometimes fail on a flaky SDK/NDK download.
+          buildozer -v android debug || {
+            echo "::warning::First attempt failed, retrying once"
+            buildozer -v android debug
+          }
+
+      - name: Upload APK as a build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tag-apk
+          path: ${{ steps.proj.outputs.dir }}/bin/*.apk
+
+      - name: Publish APK to a release (direct download on your phone)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "${{ steps.proj.outputs.dir }}"
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create latest bin/*.apk \
+            --title "Latest build" \
+            --notes "Built from commit ${GITHUB_SHA::7}. Open this page on your phone and tap the .apk to download."
