@@ -218,9 +218,9 @@ def track_list():
 SAT_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 try:
     from kivy_garden.mapview import MapView, MapSource, MapMarker, MapLayer
-    HAVE_MAP = True
-except Exception:
-    HAVE_MAP = False
+    HAVE_MAP, MAP_ERR = True, ""
+except Exception as _e:
+    HAVE_MAP, MAP_ERR = False, repr(_e)
 
 
 def area_ring(a, step=10):
@@ -829,7 +829,7 @@ class TagApp(App):
     def no_map(self):
         box = BoxLayout(orientation="vertical", spacing=dp(10), padding=dp(10))
         pop = popup("Map unavailable", box, size_hint=(.9, None), height=dp(220))
-        box.add_widget(L("This build does not include the map module.", 15, MUTED, align="center"))
+        box.add_widget(L("This build does not include the map module.\n%s" % MAP_ERR[:150], 14, MUTED, align="center"))
         box.add_widget(B("OK", lambda b: pop.dismiss(), kind="secondary"))
         pop.open()
 
