@@ -28,23 +28,15 @@ jobs:
           fi
           echo "dir=$(dirname "$SPEC")" >> "$GITHUB_OUTPUT"
 
-      - name: Fetch camerax_provider (QR scanner hook) if not in the repo
-        working-directory: ${{ steps.proj.outputs.dir }}
-        run: |
-          if [ ! -f camerax_provider/gradle_options.py ]; then
-            git clone https://github.com/Android-for-Python/camerax_provider.git camerax_provider
-            git -C camerax_provider checkout 7b4a85ec0c29e12004542958019eea14b122d4f8
-            rm -rf camerax_provider/.git
-          fi
-          ls camerax_provider
-
       - name: Check for music tracks
         working-directory: ${{ steps.proj.outputs.dir }}
         run: |
-          if ls tracks/*.ogg >/dev/null 2>&1; then
-            ls tracks/*.ogg
+          shopt -s nullglob nocaseglob
+          files=(tracks/*.{ogg,mp3,wav,m4a,aac,flac,opus,3gp,mid,midi})
+          if [ ${#files[@]} -gt 0 ]; then
+            printf '%s\n' "${files[@]}"
           else
-            echo "::warning::No .ogg files in tracks/ - the APK will build but have no music. Upload lastman.ogg and your killer themes to tracks/."
+            echo "::warning::No music files in tracks/ - the APK will build but have no music. Upload a lastman song (any format, e.g. lastman.mp3) and your killer themes to tracks/."
           fi
 
       - uses: actions/setup-python@v5
