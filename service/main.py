@@ -140,15 +140,24 @@ def play(key, path, vol):
         mp, cur = None, key  # remember the key so we don't retry every second
 
 
+AUDIO_EXTS = (".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".3gp", ".mid", ".midi")
+
+
+def audio_files():
+    if not os.path.isdir(TRACKS):
+        return []
+    return sorted(f for f in os.listdir(TRACKS) if f.lower().endswith(AUDIO_EXTS))
+
+
 def track_path(key, S):
     if key == "lastman":
-        name = S.get("lm_track") or "lastman.ogg"
-        if not os.path.exists(os.path.join(TRACKS, name)):
-            name = "lastman.ogg"
+        name = S.get("lm_track") or ""
+        if not name or not os.path.exists(os.path.join(TRACKS, name)):
+            name = next((f for f in audio_files() if f.startswith("lastman")), "")
     else:
         name = KILLER_TRACK
-        if not name and os.path.isdir(TRACKS):
-            files = sorted(f for f in os.listdir(TRACKS) if f.endswith(".ogg") and not f.startswith("lastman"))
+        if not name:
+            files = [f for f in audio_files() if not f.startswith("lastman")]
             name = files[0] if files else ""
     return os.path.join(TRACKS, name) if name else None
 
@@ -384,13 +393,16 @@ def main():
     threading.Thread(target=playback_loop, daemon=True).start()
 
     last = None
+    seen_play = False
     while True:
         time.sleep(1)
         S = st["S"]
         if not S:
             continue
-        if S["phase"] == "over":
-            win = "Killer wins" if S.get("win") == "killer" else "Survivors win"
+        if S["phase"] == "play":
+            seen_play = True
+        elif seen_play:  # the round ended: the room is back on the lobby screen
+            win = "Killer wins" if S.get("last") == "killer" else "Survivors win"
             stop_audio()
             notify("TAG - game over", win)
             time.sleep(4)
