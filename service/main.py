@@ -217,7 +217,7 @@ def voice_in(kind, data):
     sid = bytes(data[:3]).decode("ascii", "ignore")
     if sid == ME:
         return
-    pcm = ulaw2lin(bytes(data[3:]), 2)
+    pcm = ulaw2lin(bytes(data[3:]))
     with vlock:
         q = jit.setdefault(sid, collections.deque())
         q.append(pcm)
@@ -226,11 +226,32 @@ def voice_in(kind, data):
         seen[sid] = time.time()
 
 
+ByteBuffer = autoclass("java.nio.ByteBuffer")
+_dbuf = ByteBuffer.allocateDirect(CHUNK_BYTES)  # AudioRecord fills this one
+_hbuf = ByteBuffer.allocate(CHUNK_BYTES)        # heap copy, so .array() can hand the bytes back to Python
+
+
+def mic_read(rec):
+    """Read one chunk from the mic -> bytes (b'' if nothing). pyjnius copies Python buffers into Java,
+    so the audio can't be read into a bytearray; read into a direct ByteBuffer and copy it out instead."""
+    _dbuf.clear()
+    n = rec.read(_dbuf, CHUNK_BYTES)
+    if n <= 0:
+        return b""
+    _dbuf.position(0)
+    _dbuf.limit(n)
+    _hbuf.clear()
+    _hbuf.put(_dbuf)
+    raw = _hbuf.array()
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw[:n])
+    return bytes((v & 0xFF) for v in list(raw)[:n])  # Java bytes are signed
+
+
 def capture_loop():
     AudioRecord = autoclass("android.media.AudioRecord")
     rec = None
-    buf = bytearray(CHUNK_BYTES)
-    noise, hang, last_on = 250.0, 0, 0.0
+    last_on, logged = 0.0, False
     while alive:
         read_ctl()
         S, me = my_state()
@@ -250,26 +271,32 @@ def capture_loop():
                     pass
                 rec = None
                 continue
-            rec.read(buf, 0, CHUNK_BYTES)  # keep the mic warm for 10 s and throw the audio away,
+            mic_read(rec)  # keep the mic warm for 10 s and throw the audio away,
             continue                       # so the next press starts instantly with no clipped first word
         if rec is None:
             try:
                 size = max(AudioRecord.getMinBufferSize(RATE, 16, 2), CHUNK_BYTES * 4)
                 rec = AudioRecord(7, RATE, 16, 2, size)  # 7 = VOICE_COMMUNICATION (echo/noise processing)
                 rec.startRecording()
+                logged = False
             except Exception:
                 log("mic failed", traceback.format_exc())
                 rec = None
                 time.sleep(2)
                 continue
-        n = rec.read(buf, 0, CHUNK_BYTES)
-        if n <= 0:
+        pcm = mic_read(rec)
+        if not pcm:
             time.sleep(0.05)
             continue
-        pcm = bytes(buf[:n])  # push-to-talk: everything is sent while the Talk button is held
+        if not logged:  # one-off sanity check in logcat: peak 0 means the mic is silent/blocked
+            logged = True
+            a = array("h")
+            a.frombytes(pcm[: len(pcm) // 2 * 2])
+            log("mic ok, first chunk peak =", max((abs(v) for v in a), default=0))
+        pcm = pcm  # push-to-talk: everything is sent while the Talk button is held
         try:
             client.publish(PFX + CODE + ("/vt" if mic == "team" else "/va"),
-                           ME_B + lin2ulaw(pcm, 2), qos=0)
+                           ME_B + lin2ulaw(pcm), qos=0)
         except Exception:
             pass
     if rec is not None:
