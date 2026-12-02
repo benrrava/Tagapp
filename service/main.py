@@ -5,7 +5,7 @@ Keeps the game alive while the screen is locked:
   * shows a live countdown + your status in the notification (readable on the lock screen)
 It listens to the same MQTT room state as the app and stops itself when the game ends.
 """
-import json, os, time, traceback
+import audioop, collections, json, os, threading, time, traceback
 from math import ceil
 import paho.mqtt.client as mqtt
 from jnius import autoclass
@@ -22,6 +22,7 @@ def ms():
 arg = json.loads(os.environ.get("PYTHON_SERVICE_ARGUMENT") or "{}")
 CODE, ME, OFF, TRACKS = arg["code"], arg["me"], arg.get("off", 0), arg["tracks"]
 KILLER_TRACK = arg.get("track") or ""
+CTL = arg.get("ctl")  # small JSON file the app writes with the voice settings (mic mode, hear on/off)
 
 PythonService = autoclass("org.kivy.android.PythonService")
 svc = PythonService.mService
@@ -116,15 +117,171 @@ st = {"S": None}
 
 
 def on_connect(c, u, f, rc, p):
-    c.subscribe(PFX + CODE + "/state", 1)  # the retained state arrives immediately
+    # state (retained, arrives immediately) + the two voice channels: /va = everyone, /vt = survivors only
+    c.subscribe([(PFX + CODE + "/state", 1), (PFX + CODE + "/va", 0), (PFX + CODE + "/vt", 0)])
 
 
 def on_message(c, u, msg):
     try:
         if msg.topic.endswith("/state"):
             st["S"] = json.loads(msg.payload)
+        elif msg.topic.endswith("/va") or msg.topic.endswith("/vt"):
+            voice_in(msg.topic[-2:], msg.payload)
     except Exception:
         log(traceback.format_exc())
+
+
+# ---------- voice chat ----------
+# 8 kHz 16-bit mono, sent as 100 ms packets compressed to 8-bit mu-law (~8 KB/s while talking).
+# Push-to-talk: packets are only sent while the Talk button is held. QoS 0 for low latency.
+RATE, CHUNK_BYTES = 8000, 1600
+ctl = {"mic": "off", "hear": True}
+vlock = threading.Lock()
+jit, seen, playing = {}, {}, set()  # per-speaker jitter queues, last-heard times, speakers being played
+alive = True
+client = None
+ME_B = ME.encode("ascii", "ignore")[:3].ljust(3, b"_")
+_ctl_mtime = [0]
+
+
+def read_ctl():
+    if not CTL:
+        return
+    try:
+        m = os.path.getmtime(CTL)
+        if m != _ctl_mtime[0]:
+            _ctl_mtime[0] = m
+            with open(CTL) as f:
+                d = json.load(f)
+            ctl["mic"], ctl["hear"] = d.get("mic", "off"), bool(d.get("hear", True))
+    except Exception:
+        pass
+
+
+def my_state():
+    S = st["S"]
+    me = S["players"].get(ME) if S else None
+    return S, me
+
+
+def voice_in(kind, data):
+    """A voice packet arrived: 3 bytes sender id + mu-law audio. Queue it for the playback thread."""
+    if len(data) < 10 or not ctl["hear"]:
+        return
+    S, me = my_state()
+    if not me or S["phase"] != "play":
+        return
+    if kind == "vt" and me["role"] != "surv":  # the killer never hears the survivors-only channel
+        return
+    sid = bytes(data[:3]).decode("ascii", "ignore")
+    if sid == ME:
+        return
+    pcm = audioop.ulaw2lin(bytes(data[3:]), 2)
+    with vlock:
+        q = jit.setdefault(sid, collections.deque())
+        q.append(pcm)
+        while len(q) > 6:  # cap the delay at ~600 ms: drop the oldest audio instead of lagging
+            q.popleft()
+        seen[sid] = time.time()
+
+
+def capture_loop():
+    AudioRecord = autoclass("android.media.AudioRecord")
+    rec = None
+    buf = bytearray(CHUNK_BYTES)
+    noise, hang, last_on = 250.0, 0, 0.0
+    while alive:
+        read_ctl()
+        S, me = my_state()
+        mic = ctl["mic"]
+        on = bool(me) and S["phase"] == "play" and mic in ("all", "team") and (mic == "all" or me["role"] == "surv")
+        if on:
+            last_on = time.time()
+        else:
+            if rec is None:
+                time.sleep(0.1)  # idle: poll the Talk button state ten times a second
+                continue
+            if time.time() - last_on > 10:  # not talking for a while: release the mic (indicator goes away)
+                try:
+                    rec.stop()
+                    rec.release()
+                except Exception:
+                    pass
+                rec = None
+                continue
+            rec.read(buf, 0, CHUNK_BYTES)  # keep the mic warm for 10 s and throw the audio away,
+            continue                       # so the next press starts instantly with no clipped first word
+        if rec is None:
+            try:
+                size = max(AudioRecord.getMinBufferSize(RATE, 16, 2), CHUNK_BYTES * 4)
+                rec = AudioRecord(7, RATE, 16, 2, size)  # 7 = VOICE_COMMUNICATION (echo/noise processing)
+                rec.startRecording()
+            except Exception:
+                log("mic failed", traceback.format_exc())
+                rec = None
+                time.sleep(2)
+                continue
+        n = rec.read(buf, 0, CHUNK_BYTES)
+        if n <= 0:
+            time.sleep(0.05)
+            continue
+        pcm = bytes(buf[:n])  # push-to-talk: everything is sent while the Talk button is held
+        try:
+            client.publish(PFX + CODE + ("/vt" if mic == "team" else "/va"),
+                           ME_B + audioop.lin2ulaw(pcm, 2), qos=0)
+        except Exception:
+            pass
+    if rec is not None:
+        try:
+            rec.stop()
+            rec.release()
+        except Exception:
+            pass
+
+
+def playback_loop():
+    AudioTrack = autoclass("android.media.AudioTrack")
+    track = None
+    while alive:
+        chunks = []
+        with vlock:
+            for sid in list(jit):
+                q = jit[sid]
+                if time.time() - seen.get(sid, 0) > 5 and not q:  # speaker went quiet: forget them
+                    del jit[sid]
+                    playing.discard(sid)
+                    continue
+                if sid not in playing:
+                    if len(q) < 2:  # wait for a small cushion before starting a burst (smooths network jitter)
+                        continue
+                    playing.add(sid)
+                if q:
+                    chunks.append(q.popleft())
+                else:
+                    playing.discard(sid)
+        if not chunks:
+            time.sleep(0.03)
+            continue
+        n = min(len(c) for c in chunks)
+        mixed = chunks[0][:n]
+        for c in chunks[1:]:
+            mixed = audioop.add(mixed, c[:n], 2)  # several people talking at once: sum them
+        try:
+            if track is None:
+                size = max(AudioTrack.getMinBufferSize(RATE, 4, 2), CHUNK_BYTES * 3)
+                track = AudioTrack(3, RATE, 4, 2, size, 1)  # STREAM_MUSIC, mono, 16-bit, MODE_STREAM
+                track.play()
+            track.write(bytearray(mixed), 0, len(mixed))  # blocks until buffered: this paces playback
+        except Exception:
+            log("playback failed", traceback.format_exc())
+            track = None
+            time.sleep(1)
+    if track is not None:
+        try:
+            track.stop()
+            track.release()
+        except Exception:
+            pass
 
 
 def status_of(S, me, h):
@@ -153,6 +310,10 @@ def main():
     c.on_connect, c.on_message = on_connect, on_message
     c.connect_async(BROKER, 1883, keepalive=30)
     c.loop_start()
+    global client, alive
+    client = c
+    threading.Thread(target=capture_loop, daemon=True).start()
+    threading.Thread(target=playback_loop, daemon=True).start()
 
     last = None
     while True:
@@ -194,6 +355,7 @@ def main():
             except Exception:
                 pass
 
+    alive = False
     c.loop_stop()
     stop_audio()
     try:
