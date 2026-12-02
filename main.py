@@ -40,7 +40,11 @@ def show_error(tb):
 
 class _ShowErrors(ExceptionHandler):
     def handle_exception(self, inst):
-        show_error(traceback.format_exc())
+        tb = traceback.format_exc()
+        if "mapview" in tb and "Unable to load image" in tb:  # a bad map tile: skip it, don't spam popups
+            print(tb, flush=True)
+            return ExceptionManager.PASS
+        show_error(tb)
         return ExceptionManager.PASS
 
 
@@ -266,6 +270,20 @@ if HAVE_MAP:
                 except Exception:
                     print(traceback.format_exc(), flush=True)
             return r
+
+
+def tile_probe(cb):
+    """Download one satellite tile and report what the server really sent (diagnoses bad-tile errors)."""
+    def run():
+        try:
+            import requests
+            r = requests.get(SAT_URL.format(z=3, x=2, y=3), timeout=8, headers={"User-Agent": "TagGame/1.0"})
+            msg = "Tile test: HTTP %s, %s, %d bytes" % (r.status_code, r.headers.get("content-type", "?"),
+                                                        len(r.content))
+        except Exception as e:
+            msg = "Tile test failed: %s %s" % (type(e).__name__, str(e)[:80])
+        Clock.schedule_once(lambda dt: cb(msg))
+    threading.Thread(target=run, daemon=True).start()
 
 
 class TagApp(App):
@@ -860,6 +878,9 @@ class TagApp(App):
         mv = self.map_view(self.S.get("area"))
         box = BoxLayout(orientation="vertical", spacing=dp(8))
         box.add_widget(mv)
+        info = L("Checking map tiles...", 12, MUTED, align="center")
+        tile_probe(lambda m: setattr(info, "text", m))
+        box.add_widget(info)
         box.add_widget(B("Close", lambda b: pop.dismiss(), kind="secondary"))
         pop = popup("Map", box, size_hint=(.96, .9))
         st = {"m": None, "f": None}
@@ -911,7 +932,10 @@ class TagApp(App):
         row.add_widget(B("Clear", clear, kind="secondary"))
         row.add_widget(B("Cancel", lambda b: pop.dismiss(), kind="secondary"))
         box = BoxLayout(orientation="vertical", spacing=dp(8))
-        for w in (L("Tap the map to set the centre, then pick a radius.", 14, MUTED, align="center"), mv, spin, row):
+        info = L("Checking map tiles...", 12, MUTED, align="center")
+        tile_probe(lambda m: setattr(info, "text", m))
+        for w in (L("Tap the map to set the centre, then pick a radius.", 14, MUTED, align="center"), mv, info,
+                  spin, row):
             box.add_widget(w)
         pop = popup("Play area", box, size_hint=(.96, .94))
         pop.open()
