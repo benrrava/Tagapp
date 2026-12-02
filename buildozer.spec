@@ -4,7 +4,7 @@ version = 0.1
 package.name = tagapp
 package.domain = org.friends
 source.dir = .
-source.include_exts = py,ogg,png
+source.include_exts = py,png,ogg,mp3,wav,m4a,aac,flac,opus,3gp,mid,midi
 # Pinned: Kivy 2.3.0 does not compile against Python 3.14 (python-for-android's new default)
 # plyer/pyjnius/android = GPS + permissions + background service; mapview + requests/... = satellite map
 requirements = python3==3.11.5,hostpython3==3.11.5,kivy==2.2.1,paho-mqtt==2.1.0,qrcode,pillow,plyer,pyjnius,android,kivy_garden.mapview,requests,urllib3,idna,charset-normalizer,certifi,camera4kivy,gestures4kivy,pyzbar,libzbar
