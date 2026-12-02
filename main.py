@@ -366,6 +366,9 @@ class TagApp(App):
         self._ph = None  # phase last drawn (to spot a round ending)
         self._prev = self._prev_key = None  # song preview: the playing sound / which selector started it
         self._prev_btns = {}
+        self._prev_req = None  # token of the preview load in flight (so a stale load can be dropped)
+        self._load_cbs = {}  # song path -> callbacks waiting for its background load
+        self._preloaded = False  # in-game songs already queued for loading this round
         Window.bind(on_keyboard=self.on_key)  # Android back button
         self.connect()  # connect at launch so Host/Join don't wait for DNS + TCP + handshake
         self.home()
@@ -921,25 +924,44 @@ class TagApp(App):
         if was == key:  # the button doubles as Stop
             return
         path = os.path.join(TRACKS, name)
-        snd = SoundLoader.load(path) if os.path.isfile(path) else None
         btn = self._prev_btns.get(key)
-        if not snd:
+        if not os.path.isfile(path):
             if btn:
                 btn.text = "Can't play this file"
             return
-        snd.loop, snd.volume = False, 1.0
-        snd.bind(on_stop=lambda *a: Clock.schedule_once(lambda dt: self._prev_ended(snd)))
-        self._prev, self._prev_key = snd, key
+        tok = self._prev_req = object()
+        self._prev_key = key
         if btn:
-            btn.text = "Stop preview"
-        snd.play()
+            btn.text = "Loading..."
+
+        def done(snd):  # UI thread, after the file was opened in the background
+            if self._prev_req is not tok:  # stopped / changed while loading: drop it
+                if snd:
+                    try:
+                        snd.unload()
+                    except Exception:
+                        pass
+                return
+            b = self._prev_btns.get(key)
+            if not snd:
+                self._prev_key = self._prev_req = None
+                if b:
+                    b.text = "Can't play this file"
+                return
+            snd.loop, snd.volume = False, 1.0
+            snd.bind(on_stop=lambda *a: Clock.schedule_once(lambda dt: self._prev_ended(snd)))
+            self._prev = snd
+            if b:
+                b.text = "Stop preview"
+            snd.play()
+        self.bg_load(path, done)
 
     def _prev_ended(self, snd):  # the song finished by itself
         if self._prev is snd:
             self.stop_preview()
 
     def stop_preview(self):
-        snd, self._prev, self._prev_key = self._prev, None, None
+        snd, self._prev, self._prev_key, self._prev_req = self._prev, None, None, None
         if snd:
             try:
                 snd.stop()
@@ -1210,8 +1232,11 @@ class TagApp(App):
             return
         if S["phase"] != "play" or self.me not in S["players"]:
             self.kpos, self._kp_t = None, 0
+            self._preloaded = False
             return self.audio(None)
         h, me = self.hnow(), S["players"][self.me]
+        if not self._preloaded and not self.svc:
+            self.preload_songs(me)
         if self.timer:
             if h < S["start"]:
                 self.timer.text = "%d" % ceil((S["start"] - h) / 1000)
@@ -1309,6 +1334,58 @@ class TagApp(App):
             self._pending = False
             Clock.schedule_once(lambda dt: self.render())
 
+    # Opening a song (esp. the 4.7 MB lastman.ogg) can take a while, so it never happens on the UI thread
+    # and the in-game songs are loaded during the GET READY countdown, before they are needed.
+    def bg_load(self, path, cb):
+        """Load a sound in a background thread; cb(sound_or_None) runs on the UI thread."""
+        def run():
+            try:
+                s = SoundLoader.load(path)
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+                s = None
+            Clock.schedule_once(lambda dt: cb(s), 0)
+        threading.Thread(target=run, daemon=True).start()
+
+    def load_song(self, path, cb):
+        """Like bg_load, but one load per path: later callers just wait for the first one."""
+        cbs = self._load_cbs.setdefault(path, [])
+        cbs.append(cb)
+        if len(cbs) > 1:
+            return
+
+        def done(s):
+            if s:
+                self.snd[path] = s
+            for f in self._load_cbs.pop(path, []):
+                f(s)
+        self.bg_load(path, done)
+
+    def song_path(self, key):
+        if key == "lastman":
+            name = self.S.get("lm_track") or ""
+            if not name or not os.path.exists(os.path.join(TRACKS, name)):
+                name = default_lastman()
+        else:
+            files = track_list()[0]
+            name = self.track or (files[0] if files else "")  # fall back to the first track found
+        return name, os.path.join(TRACKS, name)
+
+    def preload_songs(self, me):
+        """Start loading this round's songs (only needed when the app plays them itself)."""
+        self._preloaded = True
+        for k in (("killer", "lastman") if me["role"] == "killer" else ("lastman",)):
+            name, path = self.song_path(k)
+            if name and os.path.isfile(path) and not self.snd.get(path):
+                self.load_song(path, lambda s: None)
+
+    def start_song(self, key, s):
+        self.music_err = ""
+        self.snd[key] = s
+        s.loop = True
+        s.volume = self.vol
+        s.play()
+
     def audio(self, key):
         if self.svc:
             key = None  # the background service plays the music now
@@ -1317,28 +1394,26 @@ class TagApp(App):
         if self.cur and self.snd.get(self.cur):
             self.snd[self.cur].stop()
         self.cur = key
-        if key:
-            if key == "lastman":
-                name = self.S.get("lm_track") or ""
-                if not name or not os.path.exists(os.path.join(TRACKS, name)):
-                    name = default_lastman()
-            else:
-                files = track_list()[0]
-                name = self.track or (files[0] if files else "")  # fall back to the first track found
-            path = os.path.join(TRACKS, name)
-            s = None
-            if not name or not os.path.isfile(path):
-                self.music_err = "no music file in the tracks folder" if not name else "missing file " + name
-            else:
-                s = self.snd.get(path) or SoundLoader.load(path)
-                self.music_err = "" if s else "could not load " + name
-            if self.music_err:
+        if not key:
+            return
+        name, path = self.song_path(key)
+        if not name or not os.path.isfile(path):
+            self.music_err = "no music file in the tracks folder" if not name else "missing file " + name
+            print("AUDIO:", self.music_err, TRACKS, flush=True)
+            self.snd[key] = None
+            return
+        s = self.snd.get(path)
+        if s:
+            return self.start_song(key, s)
+
+        def loaded(s):  # not preloaded yet: it starts as soon as it finishes loading
+            if not s:
+                self.music_err = "could not load " + name
                 print("AUDIO:", self.music_err, TRACKS, flush=True)
-            self.snd[path] = self.snd[key] = s
-            if s:
-                s.loop = True
-                s.volume = self.vol
-                s.play()
+            elif self.cur == key and not self.svc:  # still the song we want
+                self.start_song(key, s)
+        self.snd[key] = None
+        self.load_song(path, loaded)
 
 
 TagApp().run()

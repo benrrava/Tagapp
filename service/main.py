@@ -60,6 +60,9 @@ def ms():
     return time.time() * 1000
 
 
+T0 = time.time()  # service start, so the logcat lines below show where the time goes
+
+
 arg = json.loads(os.environ.get("PYTHON_SERVICE_ARGUMENT") or "{}")
 CODE, ME, OFF, TRACKS = arg["code"], arg["me"], arg.get("off", 0), arg["tracks"]
 KILLER_TRACK = arg.get("track") or ""
@@ -74,7 +77,7 @@ MediaPlayer = autoclass("android.media.MediaPlayer")
 
 
 def log(*a):
-    print("[tagsvc]", *a, flush=True)
+    print("[tagsvc] t+%.1fs" % (time.time() - T0), *a, flush=True)
 
 
 # ---------- notification ----------
@@ -110,6 +113,42 @@ def notify(title, text, end_local_ms=None):
 # ---------- audio ----------
 mp = None
 cur = None
+ready, tried = {}, set()  # path -> prepared (paused) MediaPlayer; paths already queued for preparing
+ready_lock = threading.Lock()
+
+
+def make_player(path):
+    p = MediaPlayer()
+    p.setDataSource(path)
+    p.setLooping(True)
+    p.setWakeMode(svc, 1)  # PARTIAL_WAKE_LOCK: keep playing with the screen off
+    p.prepare()  # the slow part (opens + parses the file); done ahead of time by preload()
+    return p
+
+
+def preload(path):
+    """Prepare a song in the background so starting it later is just MediaPlayer.start()."""
+    with ready_lock:
+        if not path or path in tried or not os.path.isfile(path):
+            return
+        tried.add(path)
+    try:
+        p = make_player(path)
+        with ready_lock:
+            ready[path] = p
+        log("prepared", os.path.basename(path))
+    except Exception:
+        log("could not prepare", path, traceback.format_exc())
+
+
+def release_ready():
+    with ready_lock:
+        players, _ = list(ready.values()), ready.clear()
+    for p in players:
+        try:
+            p.release()
+        except Exception:
+            pass
 
 
 def stop_audio():
@@ -127,14 +166,15 @@ def play(key, path, vol):
     global mp, cur
     stop_audio()
     try:
-        mp = MediaPlayer()
-        mp.setDataSource(path)
-        mp.setLooping(True)
-        mp.setWakeMode(svc, 1)  # PARTIAL_WAKE_LOCK: keep playing with the screen off
-        mp.prepare()
+        with ready_lock:
+            mp = ready.pop(path, None)
+        if mp is None:  # not prepared yet: do it now (this is the slow path)
+            log("not preloaded, preparing", os.path.basename(path))
+            mp = make_player(path)
         mp.setVolume(vol, vol)
         mp.start()
         cur = key
+        log("started", key)
     except Exception:
         log("could not play", path, traceback.format_exc())
         mp, cur = None, key  # remember the key so we don't retry every second
@@ -394,11 +434,16 @@ def main():
 
     last = None
     seen_play = False
+    last_vol = None
+    got_state = False
     while True:
-        time.sleep(1)
+        time.sleep(0.25)  # was 1 s: the song can start up to a second late with a 1 s poll
         S = st["S"]
         if not S:
             continue
+        if not got_state:
+            got_state = True
+            log("first game state received")
         if S["phase"] == "play":
             seen_play = True
         elif seen_play:  # the round ended: the room is back on the lobby screen
@@ -418,6 +463,12 @@ def main():
             last = (title, text)
             notify(title, text, S["end"] - OFF)
 
+        # get the songs ready while the countdown runs (killer theme only for the killer)
+        for k in (("killer", "lastman") if killer else ("lastman",)):
+            tp = track_path(k, S)
+            if tp and tp not in tried:
+                threading.Thread(target=preload, args=(tp,), daemon=True).start()
+
         key = "lastman" if (S.get("lm") and h >= S["lm_at"]) else ("killer" if killer and h >= S["rel"] else None)
         vol = QUIET_VOL if S["end"] - h < QUIET_LAST else 1.0
         if key != cur:
@@ -429,7 +480,8 @@ def main():
                 else:
                     log("track missing for", key, path)
                     cur = key
-        elif mp is not None:
+        elif mp is not None and vol != last_vol:
+            last_vol = vol
             try:
                 mp.setVolume(vol, vol)
             except Exception:
@@ -438,6 +490,7 @@ def main():
     alive = False
     c.loop_stop()
     stop_audio()
+    release_ready()
     try:
         svc.stopForeground(True)
         svc.stopSelf()
