@@ -5,7 +5,8 @@ Keeps the game alive while the screen is locked:
   * shows a live countdown + your status in the notification (readable on the lock screen)
 It listens to the same MQTT room state as the app and stops itself when the game ends.
 """
-import audioop, collections, json, os, threading, time, traceback
+import collections, json, os, threading, time, traceback
+from array import array
 from math import ceil
 import paho.mqtt.client as mqtt
 from jnius import autoclass
@@ -13,6 +14,46 @@ from jnius import autoclass
 BROKER, PFX = "broker.hivemq.com", "dbdtag/"
 CHANNEL = "tag_game"
 QUIET_LAST, QUIET_VOL = 60000, 0.5  # final minute: song at 50% (keep in sync with main.py)
+
+
+# ---------- mu-law codec ----------
+# python-for-android leaves the stdlib "audioop" module out of the APK, so the codec is done here.
+def _ulaw_enc(s):
+    sign = 0x80 if s < 0 else 0
+    s = min(abs(s), 32635) + 0x84
+    exp = max(0, s.bit_length() - 8)
+    return ~(sign | (exp << 4) | ((s >> (exp + 3)) & 0x0F)) & 0xFF
+
+
+def _ulaw_dec(u):
+    u = ~u & 0xFF
+    s = (((u & 0x0F) << 3) + 0x84) << ((u >> 4) & 7)
+    s -= 0x84
+    return -s if u & 0x80 else s
+
+
+ULAW_ENC = bytes(_ulaw_enc(s - 32768) for s in range(65536))  # indexed by sample + 32768
+ULAW_DEC = [_ulaw_dec(u) for u in range(256)]
+
+
+def lin2ulaw(pcm):
+    """16-bit little-endian PCM bytes -> mu-law bytes."""
+    a = array("h")
+    a.frombytes(pcm[: len(pcm) // 2 * 2])
+    return bytes(ULAW_ENC[v + 32768] for v in a)
+
+
+def ulaw2lin(data):
+    """mu-law bytes -> 16-bit little-endian PCM bytes."""
+    return array("h", [ULAW_DEC[b] for b in data]).tobytes()
+
+
+def mix(a, b):
+    """Sum two 16-bit PCM buffers (clipped)."""
+    x, y = array("h"), array("h")
+    x.frombytes(a)
+    y.frombytes(b)
+    return array("h", [max(-32768, min(32767, i + j)) for i, j in zip(x, y)]).tobytes()
 
 
 def ms():
@@ -176,7 +217,7 @@ def voice_in(kind, data):
     sid = bytes(data[:3]).decode("ascii", "ignore")
     if sid == ME:
         return
-    pcm = audioop.ulaw2lin(bytes(data[3:]), 2)
+    pcm = ulaw2lin(bytes(data[3:]), 2)
     with vlock:
         q = jit.setdefault(sid, collections.deque())
         q.append(pcm)
@@ -228,7 +269,7 @@ def capture_loop():
         pcm = bytes(buf[:n])  # push-to-talk: everything is sent while the Talk button is held
         try:
             client.publish(PFX + CODE + ("/vt" if mic == "team" else "/va"),
-                           ME_B + audioop.lin2ulaw(pcm, 2), qos=0)
+                           ME_B + lin2ulaw(pcm, 2), qos=0)
         except Exception:
             pass
     if rec is not None:
@@ -265,7 +306,7 @@ def playback_loop():
         n = min(len(c) for c in chunks)
         mixed = chunks[0][:n]
         for c in chunks[1:]:
-            mixed = audioop.add(mixed, c[:n], 2)  # several people talking at once: sum them
+            mixed = mix(mixed, c[:n])  # several people talking at once: sum them
         try:
             if track is None:
                 size = max(AudioTrack.getMinBufferSize(RATE, 4, 2), CHUNK_BYTES * 3)
