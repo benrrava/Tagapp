@@ -120,7 +120,7 @@ class TagApp(App):
         self.c.loop_start()
 
     def joined(self, dt):
-        self.send(t="join", n=self.name)
+        self.send(t="join", n=self.pname)
         for i in range(6):  # NTP-style clock sync, keep the lowest-RTT sample
             Clock.schedule_once(lambda dt: self.send(t="ping", t0=ms()), i * 0.3)
 
@@ -227,7 +227,7 @@ class TagApp(App):
         self.go(self.cd.text.strip().upper(), False)
 
     def go(self, code, host):
-        self.name = self.nm.text.strip() or "player"
+        self.pname = self.nm.text.strip() or "player"
         self.code, self.host = code, host
         self.me = "".join(random.choices(string.ascii_lowercase, k=3))
         self.connect()
