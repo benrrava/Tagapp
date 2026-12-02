@@ -1,7 +1,7 @@
 """TAG background service (python-for-android foreground service).
 
 Keeps the game alive while the screen is locked:
-  * plays the killer / last-man song (Android MediaPlayer, so it doesn't depend on the Kivy clock)
+  * plays the killer / last-man song (gapless PCM-in-RAM player, pcmplayer.py, so it doesn't depend on the Kivy clock)
   * shows a live countdown + your status in the notification (readable on the lock screen)
 It listens to the same MQTT room state as the app and stops itself when the game ends.
 """
@@ -73,7 +73,6 @@ svc = PythonService.mService
 SDK = autoclass("android.os.Build$VERSION").SDK_INT
 Context = autoclass("android.content.Context")
 NotificationBuilder = autoclass("android.app.Notification$Builder")
-MediaPlayer = autoclass("android.media.MediaPlayer")
 
 
 def log(*a):
@@ -117,166 +116,31 @@ ready, tried = {}, set()  # path -> prepared (not started) Song; paths already q
 ready_lock = threading.Lock()
 
 
-class Song:
-    """One song: either a single file (looped by MediaPlayer), or, if a folder "<song>.chunks" sits next to
-    it (made by chunker.sh), a series of short chunks played back to back with MediaPlayer.setNextMediaPlayer.
-    Opening a short chunk is fast no matter how long the song is, so the song starts almost instantly."""
+# pcmplayer.py sits next to main.py / tracks/ in the app folder (TRACKS = <app folder>/tracks)
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(TRACKS)))
+import pcmplayer  # noqa: E402
 
-    def __init__(self, path):
-        d = os.path.splitext(path)[0] + ".chunks"
-        files = sorted(os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(AUDIO_EXTS)) \
-            if os.path.isdir(d) else []
-        self.files = files if len(files) > 1 else [files[0] if files else path]
-        self.chunked = len(self.files) > 1
-        self.i = 0  # which chunk is in self.cur
-        self.cur = self.nxt = None
-        self.vol = 1.0
-        self.lock = threading.Lock()
-        self.linking = False
-        self.idle_since = None
-
-    def _make(self, i):
-        p = MediaPlayer()
-        p.setDataSource(self.files[i])
-        p.setLooping(not self.chunked)  # single file: loop it; chunks must finish so the next one takes over
-        p.setWakeMode(svc, 1)  # PARTIAL_WAKE_LOCK: keep playing with the screen off
-        p.prepare()
-        p.setVolume(self.vol, self.vol)
-        return p
-
-    def open(self):
-        """Open the first chunk (what start() needs)."""
-        with self.lock:
-            if self.cur is None:
-                self.cur = self._make(0)
-
-    def link_next(self):
-        """Open the chunk after the current one and tell the framework to switch to it seamlessly."""
-        with self.lock:
-            if not self.chunked or self.cur is None or self.nxt is not None or self.linking:
-                return
-            self.linking = True
-            i = self.i
-        p = None
-        try:
-            p = self._make((i + 1) % len(self.files))  # the slow part, done outside the lock
-            with self.lock:
-                if self.nxt is None and self.i == i and self.cur is not None:
-                    self.cur.setNextMediaPlayer(p)
-                    self.nxt, p = p, None
-        except Exception:
-            log("could not link next chunk", traceback.format_exc())
-        finally:
-            self.linking = False
-            if p is not None:
-                try:
-                    p.release()
-                except Exception:
-                    pass
-
-    def prepare(self):
-        self.open()
-        self.link_next()
-
-    def start(self, vol):
-        self.open()
-        self.set_volume(vol)
-        self.cur.start()
-        self.idle_since = None
-
-    def set_volume(self, vol):
-        self.vol = vol
-        with self.lock:
-            players = [self.cur, self.nxt]
-        for p in players:
-            if p is not None:
-                p.setVolume(vol, vol)
-
-    def _advance(self):
-        with self.lock:
-            old, self.cur, self.nxt = self.cur, self.nxt, None
-            self.i = (self.i + 1) % len(self.files)
-        self.idle_since = None
-        try:
-            old.release()
-        except Exception:
-            pass
-
-    def tick(self):
-        """Call a few times a second. When a chunk has ended and the next one took over, line up the next-next."""
-        if not self.chunked:
-            return
-        with self.lock:
-            cur, nxt = self.cur, self.nxt
-        if cur is None:
-            return
-        try:
-            if nxt is None:
-                if cur.isPlaying():
-                    self.idle_since = None
-                    threading.Thread(target=self.link_next, daemon=True).start()
-                    return
-                now = time.time()
-                if self.idle_since is None:
-                    self.idle_since = now
-                elif now - self.idle_since > 1.0 and not self.linking:  # chunk ended with nothing lined up
-                    i = (self.i + 1) % len(self.files)
-                    p = self._make(i)
-                    p.start()
-                    with self.lock:
-                        old, self.cur, self.nxt, self.i = self.cur, p, None, i
-                    self.idle_since = None
-                    try:
-                        old.release()
-                    except Exception:
-                        pass
-                    threading.Thread(target=self.link_next, daemon=True).start()
-                return
-            if cur.isPlaying():
-                self.idle_since = None
-            elif nxt.isPlaying():  # seamless handover happened
-                self._advance()
-                threading.Thread(target=self.link_next, daemon=True).start()
-            else:  # nothing playing: handover didn't happen, start the next chunk by hand (small gap)
-                now = time.time()
-                if self.idle_since is None:
-                    self.idle_since = now
-                elif now - self.idle_since > 0.5:
-                    nxt.start()
-                    self._advance()
-                    threading.Thread(target=self.link_next, daemon=True).start()
-        except Exception:
-            log("chunk tick failed", traceback.format_exc())
-
-    def release(self):
-        with self.lock:
-            players, self.cur, self.nxt = [self.cur, self.nxt], None, None
-        for p in players:
-            if p is not None:
-                try:
-                    p.stop()
-                except Exception:
-                    pass
-                try:
-                    p.release()
-                except Exception:
-                    pass
+pcmplayer.set_logger(lambda *a: log(*a))
+Song = pcmplayer.PcmSong  # chunks are decoded to RAM and streamed through one AudioTrack: no seam at the chunk ends
 
 
 def preload(path):
-    """Prepare a song in the background so starting it later is just a start() call."""
+    """Decode the first ~10 s of a song into RAM in the background, so starting it later is just a start() call."""
     with ready_lock:
         if not path or path in tried or not os.path.isfile(path):
             return
         tried.add(path)
     try:
+        t0 = time.time()
         sg = Song(path)
         sg.prepare()
         with ready_lock:
             ready[path] = sg
-        log("prepared", os.path.basename(path), "(%d chunks)" % len(sg.files) if sg.chunked else "")
+        log("preloaded head of", os.path.basename(path), "(%.1fs of audio, %d chunks) in %.2fs"
+            % (sg.cache[0].seconds, len(sg.files), time.time() - t0))
     except Exception:
-        log("could not prepare", path, traceback.format_exc())
+        log("could not preload", path, traceback.format_exc())
 
 
 def release_ready():
@@ -568,6 +432,7 @@ def main():
     seen_play = False
     last_vol = None
     got_state = False
+    preloading = False
     while True:
         time.sleep(0.25)  # was 1 s: the song can start up to a second late with a 1 s poll
         S = st["S"]
@@ -595,11 +460,19 @@ def main():
             last = (title, text)
             notify(title, text, S["end"] - OFF)
 
-        # get the songs ready while the countdown runs (killer theme only for the killer)
-        for k in (("killer", "lastman") if killer else ("lastman",)):
-            tp = track_path(k, S)
-            if tp and tp not in tried:
-                threading.Thread(target=preload, args=(tp,), daemon=True).start()
+        # get the songs ready while the countdown runs: this round's songs first (killer theme only for the
+        # killer), then the head of every other song in the tracks folder too
+        if not preloading:
+            preloading = True
+            first = [track_path(k, S) for k in (("killer", "lastman") if killer else ("lastman",))]
+            rest = [os.path.join(TRACKS, f) for f in audio_files()]
+            order = [p for p in first if p]
+            order += [p for p in rest if p not in order]
+
+            def preload_all(paths):
+                for p in paths:
+                    preload(p)  # one after another: keeps the phone responsive during the countdown
+            threading.Thread(target=preload_all, args=(order,), daemon=True).start()
 
         key = "lastman" if (S.get("lm") and h >= S["lm_at"]) else ("killer" if killer and h >= S["rel"] else None)
         vol = QUIET_VOL if S["end"] - h < QUIET_LAST else 1.0
@@ -613,7 +486,7 @@ def main():
                     log("track missing for", key, path)
                     cur = key
         elif mp is not None:
-            mp.tick()  # chunked songs: keep the next chunk lined up
+            mp.tick()  # watchdog: restarts the feeder thread if it ever dies
             if vol != last_vol:
                 last_vol = vol
                 try:
