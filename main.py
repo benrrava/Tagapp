@@ -67,6 +67,14 @@ def audio_files():
     return sorted(f for f in os.listdir(TRACKS) if f.lower().endswith(AUDIO_EXTS))
 
 
+def chunk_files(path):
+    """The short chunks of a song made by chunker.sh (tracks/<song>.chunks/000.mp3 ...), or [] if it has none."""
+    d = os.path.splitext(path)[0] + ".chunks"
+    if not os.path.isdir(d):
+        return []
+    return sorted(os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(AUDIO_EXTS))
+
+
 def default_lastman():
     """Any song can be a last-man song; with no pick yet, prefer a file named lastman*, else the first song."""
     files = audio_files()
@@ -369,6 +377,7 @@ class TagApp(App):
         self._prev = self._prev_key = None  # song preview: the playing sound / which selector started it
         self._prev_btns = {}
         self._prev_req = None  # token of the preview load in flight (so a stale load can be dropped)
+        self._prev_nxt = None  # (chunk index, sound) of the next preview chunk, loaded ahead
         self._load_cbs = {}  # song path -> callbacks waiting for its background load
         self._preloaded = False  # in-game songs already queued for loading this round
         Window.bind(on_keyboard=self.on_key)  # Android back button
@@ -930,45 +939,75 @@ class TagApp(App):
             if btn:
                 btn.text = "Can't play this file"
             return
+        files = chunk_files(path) or [path]  # chunked songs preview from the short first chunk: same wait for every song
         tok = self._prev_req = object()
         self._prev_key = key
         if btn:
             btn.text = "Loading..."
+        self.bg_load(files[0], lambda snd: self._prev_play(snd, files, 0, tok))
 
-        def done(snd):  # UI thread, after the file was opened in the background
-            if self._prev_req is not tok:  # stopped / changed while loading: drop it
-                if snd:
-                    try:
-                        snd.unload()
-                    except Exception:
-                        pass
-                return
-            b = self._prev_btns.get(key)
-            if not snd:
-                self._prev_key = self._prev_req = None
-                if b:
-                    b.text = "Can't play this file"
-                return
-            snd.loop, snd.volume = False, 1.0
-            snd.bind(on_stop=lambda *a: Clock.schedule_once(lambda dt: self._prev_ended(snd)))
-            self._prev = snd
+    def _prev_play(self, snd, files, i, tok):
+        """UI thread: chunk i of the previewed song is loaded; play it and start loading the next chunk."""
+        if self._prev_req is not tok:  # stopped / changed while loading: drop it
+            if snd:
+                try:
+                    snd.unload()
+                except Exception:
+                    pass
+            return
+        b = self._prev_btns.get(self._prev_key)
+        if not snd:
+            self._prev_key = self._prev_req = None
             if b:
-                b.text = "Stop preview"
-            snd.play()
-        self.bg_load(path, done)
+                b.text = "Can't play this file"
+            return
+        snd.loop, snd.volume = False, 1.0
+        snd.bind(on_stop=lambda *a: Clock.schedule_once(lambda dt: self._prev_ended(snd, files, i, tok)))
+        self._prev = snd
+        if b:
+            b.text = "Stop preview"
+        snd.play()
+        self._prev_nxt = None
+        if i + 1 < len(files):  # have the next chunk ready by the time this one ends
+            self.bg_load(files[i + 1], lambda s: self._prev_got_next(s, i + 1, tok))
 
-    def _prev_ended(self, snd):  # the song finished by itself
-        if self._prev is snd:
-            self.stop_preview()
+    def _prev_got_next(self, s, j, tok):
+        if self._prev_req is not tok:
+            if s:
+                try:
+                    s.unload()
+                except Exception:
+                    pass
+            return
+        self._prev_nxt = (j, s)
+
+    def _prev_ended(self, snd, files, i, tok):  # a chunk (or the whole song) finished by itself
+        if self._prev is not snd or self._prev_req is not tok:
+            return
+        try:
+            snd.unload()
+        except Exception:
+            pass
+        self._prev = None
+        if i + 1 >= len(files):  # last chunk: the preview is over
+            return self.stop_preview()
+        nxt = self._prev_nxt
+        if nxt and nxt[0] == i + 1 and nxt[1]:
+            self._prev_nxt = None
+            self._prev_play(nxt[1], files, i + 1, tok)
+        else:  # the next chunk isn't loaded yet: load it now
+            self.bg_load(files[i + 1], lambda s: self._prev_play(s, files, i + 1, tok))
 
     def stop_preview(self):
         snd, self._prev, self._prev_key, self._prev_req = self._prev, None, None, None
-        if snd:
-            try:
-                snd.stop()
-                snd.unload()
-            except Exception:
-                print(traceback.format_exc(), flush=True)
+        nxt, self._prev_nxt = self._prev_nxt, None
+        for x in (snd, nxt[1] if nxt else None):
+            if x:
+                try:
+                    x.stop()
+                    x.unload()
+                except Exception:
+                    print(traceback.format_exc(), flush=True)
         for b in self._prev_btns.values():
             b.text = "Preview song"
 
