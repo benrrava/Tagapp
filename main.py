@@ -212,6 +212,36 @@ def band_name(d):
     return "VERY FAR"
 
 
+# ---------- QR scanner (Camera4Kivy + pyzbar; falls back to typing the code if missing) ----------
+try:
+    from camera4kivy import Preview
+    from pyzbar import pyzbar
+    from pyzbar.pyzbar import ZBarSymbol
+    from PIL import Image as PILImage
+    HAVE_SCAN, SCAN_ERR = True, ""
+except Exception as _e:
+    HAVE_SCAN, SCAN_ERR = False, repr(_e)
+
+if HAVE_SCAN:
+    class QRPreview(Preview):
+        """Camera preview that reads QR codes from the live frames."""
+        on_code = None
+        _t = 0
+
+        def analyze_pixels_callback(self, pixels, image_size, image_pos, scale, mirror):
+            if time.time() - self._t < .15:  # about 6 frames per second is plenty, and saves battery
+                return
+            self._t = time.time()
+            try:
+                img = PILImage.frombytes("RGBA", image_size, pixels).convert("L")  # grayscale decodes faster
+                for b in pyzbar.decode(img, symbols=[ZBarSymbol.QRCODE]):
+                    txt = b.data.decode("utf-8", "ignore")
+                    Clock.schedule_once(lambda dt, t=txt: self.on_code and self.on_code(t))
+                    break
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+
+
 def track_list():
     """(killer themes, last-man themes) found in the tracks folder."""
     allf = sorted(f for f in os.listdir(TRACKS) if f.endswith(".ogg")) if os.path.isdir(TRACKS) else []
@@ -825,20 +855,61 @@ class TagApp(App):
             self.send(t="revive", tok=tok)
 
     def scan(self, *a):
-        try:
-            from kivy_garden.zbarcam import ZBarCam
-            z = ZBarCam()
-        except Exception as e:  # scanner missing from this build, or the camera could not start
-            print(traceback.format_exc(), flush=True)
-            return self.type_code("Scanner unavailable (%s). Type the code instead." % type(e).__name__)
-        pop = Popup(title="Scan the downed player's QR", content=z)
+        if not HAVE_SCAN:
+            return self.type_code("Scanner unavailable (%s). Type the code instead." % SCAN_ERR[:80])
+        pv = QRPreview()
+        st = {"torch": False, "done": False}
+        tbtn = Btn("Flashlight: OFF", "secondary", height=dp(56))
 
-        def got(inst, syms):
-            if syms:
-                self.revive(syms[0].data.decode())
+        def got(txt):  # called on the UI thread when a QR is read
+            tok = txt.strip().split("-")[-1]
+            if st["done"] or not (len(tok) == 4 and tok.isdigit()):  # ignore QR codes that aren't ours
+                return
+            st["done"] = True
+            self.revive(txt)
+            pop.dismiss()
+
+        def torch(*a):
+            st["torch"] = not st["torch"]
+            try:
+                pv.flash("on" if st["torch"] else "off")  # Camera4Kivy: torch states are on/off
+                tbtn.text = "Flashlight: ON" if st["torch"] else "Flashlight: OFF"
+            except Exception:
+                st["torch"] = False
+                tbtn.text = "No flashlight"
+                print(traceback.format_exc(), flush=True)
+
+        def start(dt):
+            try:
+                pv.connect_camera(camera_id="back", enable_analyze_pixels=True, analyze_pixels_resolution=720)
+            except Exception as e:
+                print(traceback.format_exc(), flush=True)
                 pop.dismiss()
-        z.bind(symbols=got)
+                self.type_code("Camera failed (%s). Type the code instead." % type(e).__name__)
+
+        def cleanup(*a):  # runs however the popup closes: release the camera and switch the torch off
+            try:
+                if st["torch"]:
+                    pv.flash("off")
+            except Exception:
+                pass
+            try:
+                pv.disconnect_camera()
+            except Exception:
+                pass
+        pv.on_code = got
+        tbtn.bind(on_release=torch)
+        row = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(8))
+        row.add_widget(tbtn)
+        row.add_widget(B("Type code", lambda b: (pop.dismiss(), self.type_code()), kind="secondary"))
+        row.add_widget(B("Cancel", lambda b: pop.dismiss(), kind="secondary"))
+        box = BoxLayout(orientation="vertical", spacing=dp(8))
+        box.add_widget(pv)
+        box.add_widget(row)
+        pop = popup("Scan the downed player's QR", box, size_hint=(.96, .92))
+        pop.bind(on_dismiss=cleanup)
         pop.open()
+        Clock.schedule_once(start, .4)  # let the preview get a size before the camera connects
 
     def type_code(self, note=None, *a):
         note = note if isinstance(note, str) else None  # button presses pass the button here
