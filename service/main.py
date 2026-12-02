@@ -324,11 +324,12 @@ def track_path(key, S):
     if key == "lastman":
         name = S.get("lm_track") or ""
         if not name or not os.path.exists(os.path.join(TRACKS, name)):
-            name = next((f for f in audio_files() if f.startswith("lastman")), "")
+            files = audio_files()  # any song can be a last-man song; default: a lastman* file, else the first
+            name = next((f for f in files if f.startswith("lastman")), files[0] if files else "")
     else:
         name = KILLER_TRACK
         if not name:
-            files = [f for f in audio_files() if not f.startswith("lastman")]
+            files = audio_files()  # any song can be a killer theme
             name = files[0] if files else ""
     return os.path.join(TRACKS, name) if name else None
 

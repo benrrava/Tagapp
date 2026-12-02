@@ -68,7 +68,9 @@ def audio_files():
 
 
 def default_lastman():
-    return next((f for f in audio_files() if f.startswith("lastman")), "")
+    """Any song can be a last-man song; with no pick yet, prefer a file named lastman*, else the first song."""
+    files = audio_files()
+    return next((f for f in files if f.startswith("lastman")), files[0] if files else "")
 
 
 # ---------- look & feel ----------
@@ -258,7 +260,7 @@ if HAVE_SCAN:
 def track_list():
     """(killer themes, last-man themes) found in the tracks folder."""
     allf = audio_files()
-    return [f for f in allf if not f.startswith("lastman")], [f for f in allf if f.startswith("lastman")]
+    return allf, allf  # every song can be a killer theme and a last-man theme
 
 
 # ---------- satellite map (optional: needs `mapview` in buildozer requirements) ----------
@@ -810,8 +812,7 @@ class TagApp(App):
                              fill=True, size_hint_x=.5))
             col.add_widget(row)
         allf = audio_files()
-        files = [f for f in allf if not f.startswith("lastman")]
-        lms = [f for f in allf if f.startswith("lastman")]
+        files = lms = allf  # every song can be a killer theme and a last-man theme
         self.track = self.track or (files[0] if files else None)
         if files:
             col.add_widget(cap("Killer theme"))
