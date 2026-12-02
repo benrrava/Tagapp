@@ -11,6 +11,7 @@ from kivy.uix.image import Image
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup
 from kivy.uix.spinner import Spinner
+from kivy.uix.dropdown import DropDownException
 from kivy.uix.textinput import TextInput
 from kivy.uix.scrollview import ScrollView
 from kivy.base import ExceptionHandler, ExceptionManager
@@ -42,6 +43,18 @@ ExceptionManager.add_handler(_ShowErrors())
 BROKER, PFX = "broker.hivemq.com", "dbdtag/"
 CLASSES = ["survivor", "stunner", "healer"]
 TRACKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tracks")  # put .ogg files here; lastman.ogg plays at last man standing
+
+
+class SafeSpinner(Spinner):
+    """Spinner that doesn't crash if the lobby is rebuilt while it is being tapped."""
+    def _toggle_dropdown(self, *a):
+        try:
+            super()._toggle_dropdown(*a)
+        except DropDownException:
+            try:
+                self.is_open = False
+            except Exception:
+                pass
 
 
 def ms():
@@ -78,6 +91,7 @@ class TagApp(App):
         self._lm_sent = 0
         self.snd = {}
         self.toks = {}
+        self._last = None
         self.home()
         Clock.schedule_interval(self.tick, 0.05)
         return self.root
@@ -129,6 +143,10 @@ class TagApp(App):
             return self.host_handle(m)
         if kind == "state":
             self.S = m
+            key = json.dumps(m, sort_keys=True)
+            if key == self._last:  # nothing changed: don't rebuild the screen under the user's finger
+                return
+            self._last = key
             return self.render()
         if m.get("to") != self.me:
             return
@@ -249,7 +267,7 @@ class TagApp(App):
             r.add_widget(L("ROOM " + self.code, font_size=40))
             for p in S["players"].values():
                 r.add_widget(L("%s  [%s]" % (p["n"], p["cls"])))
-            sp = Spinner(text=me["cls"], values=CLASSES)
+            sp = SafeSpinner(text=me["cls"], values=CLASSES)
             sp.bind(text=lambda i, v: self.send(t="cls", cls=v))
             r.add_widget(sp)
             allf = sorted(f for f in os.listdir(TRACKS) if f.endswith(".ogg")) if os.path.isdir(TRACKS) else []
@@ -257,13 +275,13 @@ class TagApp(App):
             lms = [f for f in allf if f.startswith("lastman")]
             self.track = self.track or (files[0] if files else None)
             if files:
-                ts = Spinner(text=self.track, values=files)
+                ts = SafeSpinner(text=self.track, values=files)
                 ts.bind(text=lambda i, v: setattr(self, "track", v))
                 r.add_widget(L("Killer theme (used only if you're the killer)"))
                 r.add_widget(ts)
             if lms:
                 self.lm = self.lm if self.lm in lms else lms[0]
-                ls = Spinner(text=self.lm, values=lms)
+                ls = SafeSpinner(text=self.lm, values=lms)
                 ls.bind(text=lambda i, v: (setattr(self, "lm", v), self.send(t="trk", lm=v)))
                 r.add_widget(L("Last-man theme (the killer's pick plays for everyone)"))
                 r.add_widget(ls)
