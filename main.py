@@ -380,6 +380,7 @@ class TagApp(App):
         self._prev_btns = {}
         self._prev_req = None  # token of the preview load in flight (so a stale load can be dropped)
         self._prev_nxt = None  # (chunk index, sound) of the next preview chunk, loaded ahead
+        self._prevp = None  # gapless PCM preview player (pcmplayer.PcmSong) while a preview plays
         self._load_cbs = {}  # song path -> callbacks waiting for its background load
         self._preloaded = False  # in-game songs already queued for loading this round
         Window.bind(on_keyboard=self.on_key)  # Android back button
@@ -949,7 +950,59 @@ class TagApp(App):
         self._prev_key = key
         if btn:
             btn.text = "Loading..."
-        self.bg_load(files[0], lambda snd: self._prev_play(snd, files, 0, tok))
+
+        def old_way():  # one Kivy sound per chunk (has a short gap between chunks)
+            self.bg_load(files[0], lambda snd: self._prev_play(snd, files, 0, tok))
+        if len(files) > 1 and self.preview_gapless(path, tok, old_way):
+            return
+        old_way()
+
+    def preview_gapless(self, path, tok, fallback):
+        """Preview through the same gapless player the game uses: every chunk is decoded to PCM and written into
+        ONE AudioTrack, so there is no stop between chunks. Returns False if that isn't possible here (desktop)."""
+        try:
+            import pcmplayer
+            import jnius  # noqa: F401  (Android only)
+        except Exception:
+            return False
+
+        def work():
+            try:
+                sg = pcmplayer.PcmSong(path, loop=False)
+                sg.prepare()  # decodes the first chunk
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+                sg = None
+            Clock.schedule_once(lambda dt: self._prevp_ready(sg, tok, fallback))
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _prevp_ready(self, sg, tok, fallback):
+        if self._prev_req is not tok:  # stopped / changed while loading
+            if sg:
+                threading.Thread(target=sg.release, daemon=True).start()
+            return
+        try:
+            if sg is None:
+                raise RuntimeError("could not prepare")
+            sg.start(1.0)
+        except Exception:
+            print(traceback.format_exc(), flush=True)
+            if sg:
+                threading.Thread(target=sg.release, daemon=True).start()
+            return fallback()
+        self._prevp = sg
+        b = self._prev_btns.get(self._prev_key)
+        if b:
+            b.text = "Stop preview"
+
+        def poll(dt):  # the song ended by itself (or broke): reset the button
+            if self._prevp is not sg:
+                return False
+            if sg.done or sg.failed:
+                self.stop_preview()
+                return False
+        Clock.schedule_interval(poll, 0.3)
 
     def _prev_play(self, snd, files, i, tok):
         """UI thread: chunk i of the previewed song is loaded; play it and start loading the next chunk."""
@@ -1004,6 +1057,9 @@ class TagApp(App):
             self.bg_load(files[i + 1], lambda s: self._prev_play(s, files, i + 1, tok))
 
     def stop_preview(self):
+        pp, self._prevp = self._prevp, None
+        if pp:  # release() waits for the feeder thread, so keep it off the UI thread
+            threading.Thread(target=pp.release, daemon=True).start()
         snd, self._prev, self._prev_key, self._prev_req = self._prev, None, None, None
         nxt, self._prev_nxt = self._prev_nxt, None
         for x in (snd, nxt[1] if nxt else None):

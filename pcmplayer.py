@@ -201,8 +201,10 @@ def preload_head(path, decoder=None):
 class PcmSong:
     """One song playing out of RAM. API: prepare() / start(vol) / set_volume(vol) / tick() / release()."""
 
-    def __init__(self, path, track_factory=None, decoder=None, wake=None):
+    def __init__(self, path, track_factory=None, decoder=None, wake=None, loop=True):
         self.path = path
+        self.loop = loop       # False: play the song once and set .done (used by the song preview)
+        self.done = False
         self.files = chunk_list(path)
         self.n = len(self.files)
         self.chunked = self.n > 1
@@ -286,6 +288,8 @@ class PcmSong:
     def _window(self, i):
         """Keep chunk i and the next AHEAD_SEC in RAM: start decoding the missing ones, drop the played ones."""
         want = [i] + [(i + k) % self.n for k in range(1, self.ahead + 1)]
+        if not self.loop:  # no wrap-around: nothing to decode after the last chunk
+            want = [j for j in want if j >= i]
         keep = set(want) | {0}
         with self.cond:
             for j in list(self.cache):
@@ -358,6 +362,12 @@ class PcmSong:
                     if first:  # first slice is in the buffer: start the hardware, so there's no underrun at the start
                         first = False
                         t.play()
+                if not self.loop and i + 1 >= self.n:  # played the last chunk: let the buffered tail drain, then finish
+                    end_t = time.time() + BUFFER_SEC + 0.15
+                    while time.time() < end_t and not self.stop_flag:
+                        time.sleep(0.05)
+                    self.done = True
+                    return
                 i = (i + 1) % self.n
         except Exception:
             self.failed = True
@@ -365,7 +375,7 @@ class PcmSong:
 
     def tick(self):
         """Called a few times a second by the service. Restarts the feeder if it died (shouldn't happen)."""
-        if self.track is None or self.stop_flag:
+        if self.track is None or self.stop_flag or self.done:
             return
         th = self.thread
         if th is not None and not th.is_alive():
