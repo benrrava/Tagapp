@@ -67,14 +67,6 @@ def audio_files():
     return sorted(f for f in os.listdir(TRACKS) if f.lower().endswith(AUDIO_EXTS))
 
 
-def chunk_files(path):
-    """The short chunks of a song made by chunker.sh (tracks/<song>.chunks/000.mp3 ...), or [] if it has none."""
-    d = os.path.splitext(path)[0] + ".chunks"
-    if not os.path.isdir(d):
-        return []
-    return sorted(os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(AUDIO_EXTS))
-
-
 def default_lastman():
     """Any song can be a last-man song; with no pick yet, prefer a file named lastman*, else the first song."""
     files = audio_files()
@@ -339,6 +331,52 @@ def tile_probe(cb):
     threading.Thread(target=run, daemon=True).start()
 
 
+class StreamPreview:
+    """Makes a streaming song (streamplayer.StreamSong) look like a Kivy Sound to the preview code."""
+
+    def __init__(self, sg):
+        self.sg, self.loop, self.volume, self._cb, self._ev = sg, False, 1.0, None, None
+
+    def bind(self, on_stop=None, **k):
+        self._cb = on_stop
+
+    def play(self):
+        self.sg.start(self.volume)
+        self._ev = Clock.schedule_interval(self._poll, 0.3)
+
+    def _poll(self, dt):  # the song ended by itself (or broke)
+        if self.sg.done or self.sg.failed:
+            if self._ev:
+                self._ev.cancel()
+            self._ev = None
+            if self._cb:
+                self._cb(self)
+
+    def stop(self):
+        if self._ev:
+            self._ev.cancel()
+            self._ev = None
+        threading.Thread(target=self.sg.release, daemon=True).start()  # release() waits for threads: not on the UI thread
+
+    unload = stop
+
+
+def open_preview_sound(path):
+    """Open a song for the preview. On Android it is streamed (starts at once, whatever its length); anywhere
+    else, or if streaming can't open it, it falls back to Kivy's SoundLoader. Runs in a background thread."""
+    try:
+        import streamplayer
+        import jnius  # noqa: F401  (Android only)
+        sg = streamplayer.StreamSong(path, loop=False)
+        sg.prepare()
+        return StreamPreview(sg)
+    except ImportError:
+        pass
+    except Exception:
+        print(traceback.format_exc(), flush=True)
+    return SoundLoader.load(path)
+
+
 class TagApp(App):
     def build(self):
         try:  # keep the screen on during the game (Android only)
@@ -376,11 +414,11 @@ class TagApp(App):
         self.vol = 1.0  # current song volume (0-1), lowered in the last minute
         self.up = False  # MQTT connection is established
         self._ph = None  # phase last drawn (to spot a round ending)
-        self._prev = self._prev_key = None  # song preview: the playing sound / which selector started it
+        self._prev = self._prev_key = self._prev_path = None  # song preview: playing sound / which selector / its file
         self._prev_btns = {}
-        self._prev_req = None  # token of the preview load in flight (so a stale load can be dropped)
-        self._prev_nxt = None  # (chunk index, sound) of the next preview chunk, loaded ahead
-        self._prevp = None  # gapless PCM preview player (pcmplayer.PcmSong) while a preview plays
+        self._prev_req = None  # token of the Preview press waiting for its song to open
+        self._pv = {}  # song path -> sound that is already opened, so Preview starts at once
+        self._pv_loading = set()
         self._load_cbs = {}  # song path -> callbacks waiting for its background load
         self._preloaded = False  # in-game songs already queued for loading this round
         Window.bind(on_keyboard=self.on_key)  # Android back button
@@ -829,7 +867,7 @@ class TagApp(App):
         if files:
             col.add_widget(cap("Killer theme"))
             ts = SafeSpinner(text=self.track, values=files)
-            ts.bind(text=lambda i, v: (self.stop_preview(), setattr(self, "track", v)))
+            ts.bind(text=lambda i, v: (self.stop_preview(), setattr(self, "track", v), self.warm_preview(v)))
             col.add_widget(ts)
             col.add_widget(self.preview_btn("killer", ts))
             col.add_widget(L("Plays for you only if you are the killer.", 14, MUTED))
@@ -837,7 +875,7 @@ class TagApp(App):
             col.add_widget(cap("Last-man theme"))
             self.lm = self.lm if self.lm in lms else lms[0]
             ls = SafeSpinner(text=self.lm, values=lms)
-            ls.bind(text=lambda i, v: (self.stop_preview(), setattr(self, "lm", v), self.send(t="trk", lm=v)))
+            ls.bind(text=lambda i, v: (self.stop_preview(), setattr(self, "lm", v), self.warm_preview(v), self.send(t="trk", lm=v)))
             col.add_widget(ls)
             col.add_widget(self.preview_btn("lm", ls))
             col.add_widget(L("The killer's pick plays for everyone.", 14, MUTED))
@@ -928,10 +966,39 @@ class TagApp(App):
             r.add_widget(B("I'm caught",lambda *a: self.send(t="down"), height=dp(72)))
 
     # ---------- song preview ----------
+    # Opening a song file is the slow part, so every selected song is opened in the background as soon as it is
+    # picked (warm_preview). Pressing Preview then only calls play(), which starts at once.
+    def warm_preview(self, name):
+        path = os.path.join(TRACKS, name or "")
+        if not name or path in self._pv or path in self._pv_loading or not os.path.isfile(path):
+            return
+        self._pv_loading.add(path)
+
+        def got(snd):
+            self._pv_loading.discard(path)
+            if not snd:
+                if self._prev_req and self._prev_req[0] == path:  # someone is waiting for it
+                    self._prev_req = self._prev_key = None
+                    for b in self._prev_btns.values():
+                        b.text = "Preview song"
+                return
+            while len(self._pv) >= 3:  # keep only a few opened songs around
+                old = self._pv.pop(next(iter(self._pv)))
+                try:
+                    old.unload()
+                except Exception:
+                    pass
+            self._pv[path] = snd
+            req = self._prev_req
+            if req and req[0] == path:  # Preview was pressed while it was still opening: play it now
+                self._prev_start(path, req)
+        self.bg_load(path, got, open_preview_sound)
+
     def preview_btn(self, key, spinner):
         b = B("Stop preview" if self._prev_key == key else "Preview song",
               lambda b: self.toggle_preview(key, spinner.text), kind="secondary", height=dp(44))
         self._prev_btns[key] = b
+        self.warm_preview(spinner.text)
         return b
 
     def toggle_preview(self, key, name):
@@ -945,130 +1012,43 @@ class TagApp(App):
             if btn:
                 btn.text = "Can't play this file"
             return
-        files = chunk_files(path) or [path]  # chunked songs preview from the short first chunk: same wait for every song
-        tok = self._prev_req = object()
+        req = self._prev_req = (path, object())
         self._prev_key = key
-        if btn:
-            btn.text = "Loading..."
+        if path in self._pv:
+            self._prev_start(path, req)  # already opened: instant
+        else:
+            if btn:
+                btn.text = "Loading..."
+            self.warm_preview(name)
 
-        def old_way():  # one Kivy sound per chunk (has a short gap between chunks)
-            self.bg_load(files[0], lambda snd: self._prev_play(snd, files, 0, tok))
-        if len(files) > 1 and self.preview_gapless(path, tok, old_way):
+    def _prev_start(self, path, req):
+        snd = self._pv.pop(path, None)
+        if snd is None or self._prev_req is not req:
             return
-        old_way()
-
-    def preview_gapless(self, path, tok, fallback):
-        """Preview through the same gapless player the game uses: every chunk is decoded to PCM and written into
-        ONE AudioTrack, so there is no stop between chunks. Returns False if that isn't possible here (desktop)."""
-        try:
-            import pcmplayer
-            import jnius  # noqa: F401  (Android only)
-        except Exception:
-            return False
-
-        def work():
-            try:
-                sg = pcmplayer.PcmSong(path, loop=False)
-                sg.prepare()  # decodes the first chunk
-            except Exception:
-                print(traceback.format_exc(), flush=True)
-                sg = None
-            Clock.schedule_once(lambda dt: self._prevp_ready(sg, tok, fallback))
-        threading.Thread(target=work, daemon=True).start()
-        return True
-
-    def _prevp_ready(self, sg, tok, fallback):
-        if self._prev_req is not tok:  # stopped / changed while loading
-            if sg:
-                threading.Thread(target=sg.release, daemon=True).start()
-            return
-        try:
-            if sg is None:
-                raise RuntimeError("could not prepare")
-            sg.start(1.0)
-        except Exception:
-            print(traceback.format_exc(), flush=True)
-            if sg:
-                threading.Thread(target=sg.release, daemon=True).start()
-            return fallback()
-        self._prevp = sg
-        b = self._prev_btns.get(self._prev_key)
-        if b:
-            b.text = "Stop preview"
-
-        def poll(dt):  # the song ended by itself (or broke): reset the button
-            if self._prevp is not sg:
-                return False
-            if sg.done or sg.failed:
-                self.stop_preview()
-                return False
-        Clock.schedule_interval(poll, 0.3)
-
-    def _prev_play(self, snd, files, i, tok):
-        """UI thread: chunk i of the previewed song is loaded; play it and start loading the next chunk."""
-        if self._prev_req is not tok:  # stopped / changed while loading: drop it
-            if snd:
-                try:
-                    snd.unload()
-                except Exception:
-                    pass
-            return
-        b = self._prev_btns.get(self._prev_key)
-        if not snd:
-            self._prev_key = self._prev_req = None
-            if b:
-                b.text = "Can't play this file"
-            return
+        self._prev_req = None
+        self._prev, self._prev_path = snd, path
         snd.loop, snd.volume = False, 1.0
-        snd.bind(on_stop=lambda *a: Clock.schedule_once(lambda dt: self._prev_ended(snd, files, i, tok)))
-        self._prev = snd
+        snd.bind(on_stop=lambda *a: Clock.schedule_once(lambda dt: self._prev_ended(snd)))
+        b = self._prev_btns.get(self._prev_key)
         if b:
             b.text = "Stop preview"
         snd.play()
-        self._prev_nxt = None
-        if i + 1 < len(files):  # have the next chunk ready by the time this one ends
-            self.bg_load(files[i + 1], lambda s: self._prev_got_next(s, i + 1, tok))
 
-    def _prev_got_next(self, s, j, tok):
-        if self._prev_req is not tok:
-            if s:
-                try:
-                    s.unload()
-                except Exception:
-                    pass
-            return
-        self._prev_nxt = (j, s)
-
-    def _prev_ended(self, snd, files, i, tok):  # a chunk (or the whole song) finished by itself
-        if self._prev is not snd or self._prev_req is not tok:
-            return
-        try:
-            snd.unload()
-        except Exception:
-            pass
-        self._prev = None
-        if i + 1 >= len(files):  # last chunk: the preview is over
-            return self.stop_preview()
-        nxt = self._prev_nxt
-        if nxt and nxt[0] == i + 1 and nxt[1]:
-            self._prev_nxt = None
-            self._prev_play(nxt[1], files, i + 1, tok)
-        else:  # the next chunk isn't loaded yet: load it now
-            self.bg_load(files[i + 1], lambda s: self._prev_play(s, files, i + 1, tok))
+    def _prev_ended(self, snd):  # the song finished by itself
+        if self._prev is snd:
+            self.stop_preview()
 
     def stop_preview(self):
-        pp, self._prevp = self._prevp, None
-        if pp:  # release() waits for the feeder thread, so keep it off the UI thread
-            threading.Thread(target=pp.release, daemon=True).start()
-        snd, self._prev, self._prev_key, self._prev_req = self._prev, None, None, None
-        nxt, self._prev_nxt = self._prev_nxt, None
-        for x in (snd, nxt[1] if nxt else None):
-            if x:
-                try:
-                    x.stop()
-                    x.unload()
-                except Exception:
-                    print(traceback.format_exc(), flush=True)
+        snd, path = self._prev, self._prev_path
+        self._prev = self._prev_key = self._prev_req = self._prev_path = None
+        if snd:
+            try:
+                snd.stop()
+                snd.unload()
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+        if path:  # open it again in the background, so the next press is instant too
+            self.warm_preview(os.path.basename(path))
         for b in self._prev_btns.values():
             b.text = "Preview song"
 
@@ -1493,11 +1473,11 @@ class TagApp(App):
 
     # Opening a song (esp. the 4.7 MB lastman.ogg) can take a while, so it never happens on the UI thread
     # and the in-game songs are loaded during the GET READY countdown, before they are needed.
-    def bg_load(self, path, cb):
+    def bg_load(self, path, cb, loader=None):
         """Load a sound in a background thread; cb(sound_or_None) runs on the UI thread."""
         def run():
             try:
-                s = SoundLoader.load(path)
+                s = (loader or SoundLoader.load)(path)
             except Exception:
                 print(traceback.format_exc(), flush=True)
                 s = None

@@ -1,11 +1,11 @@
 """TAG background service (python-for-android foreground service).
 
 Keeps the game alive while the screen is locked:
-  * plays the killer / last-man song (gapless PCM-in-RAM player, pcmplayer.py, so it doesn't depend on the Kivy clock)
+  * plays the killer / last-man song (streamed from the file, opened ahead of time during the countdown, so it doesn't depend on the Kivy clock)
   * shows a live countdown + your status in the notification (readable on the lock screen)
 It listens to the same MQTT room state as the app and stops itself when the game ends.
 """
-import collections, json, os, threading, time, traceback
+import collections, json, os, sys, threading, time, traceback
 from array import array
 from math import ceil
 import paho.mqtt.client as mqtt
@@ -110,31 +110,20 @@ def notify(title, text, end_local_ms=None):
 
 
 # ---------- audio ----------
+# Songs stream straight from their (single, unchunked) files: streamplayer.py decodes a couple of seconds ahead of the
+# speaker, so even a long song starts at once and never sits in RAM. This round's songs are opened in the background
+# during the GET READY countdown, so starting one is just start(). If streaming fails on a phone, the whole file is
+# played with android.media.MediaPlayer instead (slower to open, but it plays everywhere).
 mp = None  # the Song playing now
 cur = None
 ready, tried = {}, set()  # path -> prepared (not started) Song; paths already queued for preparing
 ready_lock = threading.Lock()
 
-
-# pcmplayer.py sits next to main.py / tracks/ in the app folder (TRACKS = <app folder>/tracks)
-import sys
-sys.path.insert(0, os.path.dirname(os.path.abspath(TRACKS)))
-try:
-    import pcmplayer  # noqa: E402
-    pcmplayer.set_logger(lambda *a: log(*a))
-    Song = pcmplayer.PcmSong  # chunks are decoded to RAM and streamed through one AudioTrack: no seam at the chunk ends
-except Exception:
-    log("pcmplayer import failed", traceback.format_exc())
-
-    def Song(path):  # play() catches this and falls back to MediaPlayer
-        raise RuntimeError("pcmplayer could not be imported")
-
-
 MUSIC_STATUS = os.path.join(os.path.dirname(CTL), "music.json") if CTL else None
 
 
 def set_music_status(state, err=""):
-    """Tell the app how the music is doing ('ok' / 'fallback' / 'failed'), so a silent failure shows on screen
+    """Tell the app how the music is doing ('ok' / 'failed'), so a failure shows on screen
     and the app can play the song itself when the service can't."""
     log("music status:", state, err)
     if not MUSIC_STATUS:
@@ -147,26 +136,50 @@ def set_music_status(state, err=""):
         log(traceback.format_exc())
 
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(TRACKS)))  # streamplayer.py sits next to main.py / tracks/
+try:
+    import streamplayer  # noqa: E402
+    streamplayer.set_logger(lambda *a: log(*a))
+except Exception:
+    streamplayer = None
+    log("streamplayer import failed", traceback.format_exc())
+
+
+def Song(path):
+    """The song player: streaming (decodes ahead while it plays). Raises if streamplayer isn't usable."""
+    if streamplayer is None:
+        raise RuntimeError("streamplayer could not be imported")
+    return streamplayer.StreamSong(path)
+
+
 class MediaPlayerSong:
-    """Fallback: android.media.MediaPlayer on the whole file, looped (the same engine the song preview uses).
-    Not gapless, but it plays on every phone."""
-    failed = False
+    """Fallback: one song file in a MediaPlayer. prepare() does the slow open of the whole file;
+    start() is then instant. Loops until released."""
 
     def __init__(self, path):
         self.path, self.p = path, None
 
     def prepare(self):
-        pass
-
-    def start(self, vol):
+        if self.p is not None:
+            return
         MediaPlayer = autoclass("android.media.MediaPlayer")
         p = MediaPlayer()
-        p.setDataSource(self.path)
-        p.setLooping(True)
-        p.prepare()
-        p.setVolume(float(vol), float(vol))
-        p.start()
+        try:
+            p.setDataSource(self.path)
+            p.setLooping(True)
+            p.prepare()
+        except Exception:
+            try:
+                p.release()
+            except Exception:
+                pass
+            raise
         self.p = p
+
+    def start(self, vol):
+        self.prepare()  # no-op when it was prepared ahead of time
+        self.set_volume(vol)
+        self.p.start()
 
     def set_volume(self, vol):
         if self.p is not None:
@@ -174,9 +187,6 @@ class MediaPlayerSong:
 
     def progress(self):
         return 1  # MediaPlayer.start() would have thrown if it couldn't play
-
-    def tick(self):
-        pass
 
     def release(self):
         p, self.p = self.p, None
@@ -189,7 +199,7 @@ class MediaPlayerSong:
 
 
 def preload(path):
-    """Decode the first ~10 s of a song into RAM in the background, so starting it later is just a start() call."""
+    """Open a song in the background so starting it later is just a start() call."""
     with ready_lock:
         if not path or path in tried or not os.path.isfile(path):
             return
@@ -200,10 +210,9 @@ def preload(path):
         sg.prepare()
         with ready_lock:
             ready[path] = sg
-        log("preloaded head of", os.path.basename(path), "(%.1fs of audio, %d chunks) in %.2fs"
-            % (sg.cache[0].seconds, len(sg.files), time.time() - t0))
+        log("prepared", os.path.basename(path), "in %.2fs" % (time.time() - t0))
     except Exception:
-        log("could not preload", path, traceback.format_exc())
+        log("could not prepare", path, traceback.format_exc())
 
 
 def release_ready():
@@ -230,20 +239,21 @@ def play(key, path, vol):
     try:
         with ready_lock:
             mp = ready.pop(path, None)
-        if mp is None:  # not prepared yet: do it now (this is the slow path)
-            log("not preloaded, preparing", os.path.basename(path))
+        if mp is None:  # not prepared yet: open it now (this is the slow path)
+            log("not prepared, opening", os.path.basename(path))
             mp = Song(path)
+        t0 = time.time()
         mp.start(vol)
         started_at[0] = time.time()
-        log("started", key)
+        log("started", key, "in %.2fs" % (time.time() - t0))
     except Exception:
         err = traceback.format_exc()
-        log("could not play with the PCM player", path, err)
+        log("could not stream", path, err)
         fall_back(path, vol, err)
 
 
 def fall_back(path, vol, why):
-    """The gapless PCM player is broken on this phone: play the whole file with MediaPlayer instead."""
+    """Streaming doesn't work on this phone: play the whole file with MediaPlayer instead."""
     global mp
     if mp is not None:
         mp.release()
@@ -252,31 +262,25 @@ def fall_back(path, vol, why):
         mp = MediaPlayerSong(path)
         mp.start(vol)
         started_at[0] = 0.0
-        set_music_status("fallback", "PCM player: " + str(why).strip().splitlines()[-1])
+        set_music_status("fallback", "streaming: " + str(why).strip().splitlines()[-1])
     except Exception:
         err = traceback.format_exc()
         log("MediaPlayer fallback failed too", err)
         if mp is not None:
             mp.release()
         mp = None
-        set_music_status("failed", str(err).strip().splitlines()[-1])
+        set_music_status("failed", err.strip().splitlines()[-1])  # the app then plays the song itself
 
 
 def watchdog(path, vol):
-    """Called a few times a second while a song should be playing."""
-    if mp is None:
-        return
-    if isinstance(mp, MediaPlayerSong):
+    """Called a few times a second while a song should be playing: fall back if streaming broke or is silent."""
+    if mp is None or isinstance(mp, MediaPlayerSong):
         return
     if getattr(mp, "failed", False):
-        fall_back(path, vol, "feeder failed (see log above)")
+        fall_back(path, vol, getattr(mp, "error", "") or "streaming failed")
     elif started_at[0] and time.time() - started_at[0] > 3:
         started_at[0] = 0.0  # checked once, 3 s after the start
-        try:
-            moved = mp.track.getPlaybackHeadPosition() > 0
-        except Exception:
-            moved = True  # can't tell: assume it is playing
-        if moved:
+        if mp.progress() > 0:
             set_music_status("ok")
         else:
             fall_back(path, vol, "AudioTrack is silent: playback position stuck at 0")
@@ -628,10 +632,7 @@ def main():
         # killer), then the head of every other song in the tracks folder too
         if not preloading:
             preloading = True
-            first = [track_path(k, S) for k in (("killer", "lastman") if killer else ("lastman",))]
-            rest = [os.path.join(TRACKS, f) for f in audio_files()]
-            order = [p for p in first if p]
-            order += [p for p in rest if p not in order]
+            order = [p for p in (track_path(k, S) for k in (("killer", "lastman") if killer else ("lastman",))) if p]
 
             def preload_all(paths):
                 for p in paths:
@@ -651,10 +652,8 @@ def main():
                     set_music_status("failed", "missing track file: %s" % path)
                     cur = key
         elif mp is not None:
-            watchdog(track_path(key, S), vol)  # fall back to MediaPlayer if the PCM player failed or is silent
-            if mp is not None:
-                mp.tick()  # restarts the feeder thread if it ever dies
-            if vol != last_vol:
+            watchdog(track_path(key, S), vol)
+            if mp is not None and vol != last_vol:
                 last_vol = vol
                 try:
                     mp.set_volume(vol)
