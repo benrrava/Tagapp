@@ -119,10 +119,73 @@ ready_lock = threading.Lock()
 # pcmplayer.py sits next to main.py / tracks/ in the app folder (TRACKS = <app folder>/tracks)
 import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(TRACKS)))
-import pcmplayer  # noqa: E402
+try:
+    import pcmplayer  # noqa: E402
+    pcmplayer.set_logger(lambda *a: log(*a))
+    Song = pcmplayer.PcmSong  # chunks are decoded to RAM and streamed through one AudioTrack: no seam at the chunk ends
+except Exception:
+    log("pcmplayer import failed", traceback.format_exc())
 
-pcmplayer.set_logger(lambda *a: log(*a))
-Song = pcmplayer.PcmSong  # chunks are decoded to RAM and streamed through one AudioTrack: no seam at the chunk ends
+    def Song(path):  # play() catches this and falls back to MediaPlayer
+        raise RuntimeError("pcmplayer could not be imported")
+
+
+MUSIC_STATUS = os.path.join(os.path.dirname(CTL), "music.json") if CTL else None
+
+
+def set_music_status(state, err=""):
+    """Tell the app how the music is doing ('ok' / 'fallback' / 'failed'), so a silent failure shows on screen
+    and the app can play the song itself when the service can't."""
+    log("music status:", state, err)
+    if not MUSIC_STATUS:
+        return
+    try:
+        with open(MUSIC_STATUS + ".tmp", "w") as f:
+            json.dump({"state": state, "err": str(err)[-200:], "t": time.time()}, f)
+        os.replace(MUSIC_STATUS + ".tmp", MUSIC_STATUS)
+    except Exception:
+        log(traceback.format_exc())
+
+
+class MediaPlayerSong:
+    """Fallback: android.media.MediaPlayer on the whole file, looped (the same engine the song preview uses).
+    Not gapless, but it plays on every phone."""
+    failed = False
+
+    def __init__(self, path):
+        self.path, self.p = path, None
+
+    def prepare(self):
+        pass
+
+    def start(self, vol):
+        MediaPlayer = autoclass("android.media.MediaPlayer")
+        p = MediaPlayer()
+        p.setDataSource(self.path)
+        p.setLooping(True)
+        p.prepare()
+        p.setVolume(float(vol), float(vol))
+        p.start()
+        self.p = p
+
+    def set_volume(self, vol):
+        if self.p is not None:
+            self.p.setVolume(float(vol), float(vol))
+
+    def progress(self):
+        return 1  # MediaPlayer.start() would have thrown if it couldn't play
+
+    def tick(self):
+        pass
+
+    def release(self):
+        p, self.p = self.p, None
+        if p is not None:
+            for fn in ("stop", "release"):
+                try:
+                    getattr(p, fn)()
+                except Exception:
+                    pass
 
 
 def preload(path):
@@ -157,9 +220,13 @@ def stop_audio():
     mp, cur = None, None
 
 
+started_at = [0.0]
+
+
 def play(key, path, vol):
     global mp, cur
     stop_audio()
+    cur = key  # remember the key so we don't retry every second, whatever happens below
     try:
         with ready_lock:
             mp = ready.pop(path, None)
@@ -167,12 +234,52 @@ def play(key, path, vol):
             log("not preloaded, preparing", os.path.basename(path))
             mp = Song(path)
         mp.start(vol)
-        cur = key
+        started_at[0] = time.time()
         log("started", key)
     except Exception:
-        log("could not play", path, traceback.format_exc())
-        stop_audio()
-        cur = key  # remember the key so we don't retry every second
+        err = traceback.format_exc()
+        log("could not play with the PCM player", path, err)
+        fall_back(path, vol, err)
+
+
+def fall_back(path, vol, why):
+    """The gapless PCM player is broken on this phone: play the whole file with MediaPlayer instead."""
+    global mp
+    if mp is not None:
+        mp.release()
+    mp = None
+    try:
+        mp = MediaPlayerSong(path)
+        mp.start(vol)
+        started_at[0] = 0.0
+        set_music_status("fallback", "PCM player: " + str(why).strip().splitlines()[-1])
+    except Exception:
+        err = traceback.format_exc()
+        log("MediaPlayer fallback failed too", err)
+        if mp is not None:
+            mp.release()
+        mp = None
+        set_music_status("failed", str(err).strip().splitlines()[-1])
+
+
+def watchdog(path, vol):
+    """Called a few times a second while a song should be playing."""
+    if mp is None:
+        return
+    if isinstance(mp, MediaPlayerSong):
+        return
+    if getattr(mp, "failed", False):
+        fall_back(path, vol, "feeder failed (see log above)")
+    elif started_at[0] and time.time() - started_at[0] > 3:
+        started_at[0] = 0.0  # checked once, 3 s after the start
+        try:
+            moved = mp.track.getPlaybackHeadPosition() > 0
+        except Exception:
+            moved = True  # can't tell: assume it is playing
+        if moved:
+            set_music_status("ok")
+        else:
+            fall_back(path, vol, "AudioTrack is silent: playback position stuck at 0")
 
 
 AUDIO_EXTS = (".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".3gp", ".mid", ".midi")
@@ -222,6 +329,19 @@ def on_message(c, u, msg):
 # Push-to-talk: packets are only sent while the Talk button is held. QoS 0 for low latency.
 RATE, CHUNK_BYTES = 8000, 1600
 ctl = {"mic": "off", "hear": True}
+vstat = {"sent": 0, "rx": 0, "played": 0, "peak": 0, "mic": "idle", "err": ""}  # shown in the app, to see where voice breaks
+VOICE_STATUS = os.path.join(os.path.dirname(CTL), "voicestat.json") if CTL else None
+
+
+def write_vstat():
+    if not VOICE_STATUS:
+        return
+    try:
+        with open(VOICE_STATUS + ".tmp", "w") as f:
+            json.dump(vstat, f)
+        os.replace(VOICE_STATUS + ".tmp", VOICE_STATUS)
+    except Exception:
+        pass
 vlock = threading.Lock()
 jit, seen, playing = {}, {}, set()  # per-speaker jitter queues, last-heard times, speakers being played
 alive = True
@@ -252,6 +372,7 @@ def my_state():
 
 def voice_in(kind, data):
     """A voice packet arrived: 3 bytes sender id + mu-law audio. Queue it for the playback thread."""
+    vstat["rx"] += 1  # raw packets that reached this phone (before any filtering)
     if len(data) < 10 or not ctl["hear"]:
         return
     S, me = my_state()
@@ -266,6 +387,7 @@ def voice_in(kind, data):
     with vlock:
         q = jit.setdefault(sid, collections.deque())
         q.append(pcm)
+        vstat["played"] += 1
         while len(q) > 6:  # cap the delay at ~600 ms: drop the oldest audio instead of lagging
             q.popleft()
         seen[sid] = time.time()
@@ -291,6 +413,21 @@ def mic_read(rec):
     if isinstance(raw, (bytes, bytearray)):
         return bytes(raw[:n])
     return bytes((v & 0xFF) for v in list(raw)[:n])  # Java bytes are signed
+
+
+def guarded(fn):
+    """Run a voice loop forever: if it ever raises, log it, show it in the app and start it again
+    (an unguarded thread would just die and voice would stay silent with no message)."""
+    def run():
+        while alive:
+            try:
+                fn()
+                return
+            except Exception:
+                vstat["err"] = (fn.__name__ + ": " + traceback.format_exc().strip().splitlines()[-1])[-120:]
+                log(fn.__name__, "crashed, restarting", traceback.format_exc())
+                time.sleep(1)
+    return run
 
 
 def capture_loop():
@@ -322,10 +459,20 @@ def capture_loop():
             try:
                 size = max(AudioRecord.getMinBufferSize(RATE, 16, 2), CHUNK_BYTES * 4)
                 rec = AudioRecord(7, RATE, 16, 2, size)  # 7 = VOICE_COMMUNICATION (echo/noise processing)
+                if rec.getState() != 1:  # 1 = STATE_INITIALIZED; anything else is almost always a denied mic permission
+                    raise RuntimeError("microphone not initialised (RECORD_AUDIO permission denied?)")
                 rec.startRecording()
                 logged = False
+                vstat["mic"] = "recording" if rec.getRecordingState() == 3 else "NOT recording"
             except Exception:
                 log("mic failed", traceback.format_exc())
+                if rec is not None:
+                    try:
+                        rec.release()
+                    except Exception:
+                        pass
+                vstat["mic"] = "FAILED"
+                vstat["err"] = traceback.format_exc().strip().splitlines()[-1][-120:]
                 rec = None
                 time.sleep(2)
                 continue
@@ -338,12 +485,19 @@ def capture_loop():
             a = array("h")
             a.frombytes(pcm[: len(pcm) // 2 * 2])
             log("mic ok, first chunk peak =", max((abs(v) for v in a), default=0))
-        pcm = pcm  # push-to-talk: everything is sent while the Talk button is held
+        a2 = array("h")
+        a2.frombytes(pcm[: len(pcm) // 2 * 2])
+        vstat["peak"] = max((abs(v) for v in a2), default=0)  # 0 all the time = the phone gives this service a silent mic
+        # push-to-talk: everything is sent while the Talk button is held
         try:
-            client.publish(PFX + CODE + ("/vt" if mic == "team" else "/va"),
-                           ME_B + lin2ulaw(pcm), qos=0)
+            info = client.publish(PFX + CODE + ("/vt" if mic == "team" else "/va"),
+                                  ME_B + lin2ulaw(pcm), qos=0)
+            if info.rc == 0:
+                vstat["sent"] += 1
+            else:
+                vstat["err"] = "publish failed rc=%s (not connected to the broker?)" % info.rc
         except Exception:
-            pass
+            vstat["err"] = traceback.format_exc().strip().splitlines()[-1][-120:]
     if rec is not None:
         try:
             rec.stop()
@@ -366,6 +520,8 @@ def playback_loop():
                     continue
                 if sid not in playing:
                     if len(q) < 2:  # wait for a small cushion before starting a burst (smooths network jitter)
+                        if q and time.time() - seen.get(sid, 0) > 0.5:
+                            q.clear()  # a lone leftover packet of a finished burst: drop it, don't replay it later
                         continue
                     playing.add(sid)
                 if q:
@@ -425,8 +581,14 @@ def main():
     c.loop_start()
     global client, alive
     client = c
-    threading.Thread(target=capture_loop, daemon=True).start()
-    threading.Thread(target=playback_loop, daemon=True).start()
+    threading.Thread(target=guarded(capture_loop), daemon=True).start()
+    threading.Thread(target=guarded(playback_loop), daemon=True).start()
+    try:  # keep Wi-Fi awake with the screen off, or the voice packets stop arriving
+        wm = svc.getApplicationContext().getSystemService(Context.WIFI_SERVICE)
+        wfl = wm.createWifiLock(4 if SDK >= 29 else 3, "tag:voice")  # LOW_LATENCY / FULL_HIGH_PERF
+        wfl.acquire()
+    except Exception:
+        log("no wifi lock", traceback.format_exc())
 
     last = None
     seen_play = False
@@ -435,6 +597,8 @@ def main():
     preloading = False
     while True:
         time.sleep(0.25)  # was 1 s: the song can start up to a second late with a 1 s poll
+        vstat["mqtt"] = "connected" if c.is_connected() else "NOT connected"
+        write_vstat()
         S = st["S"]
         if not S:
             continue
@@ -484,9 +648,12 @@ def main():
                     play(key, path, vol)
                 else:
                     log("track missing for", key, path)
+                    set_music_status("failed", "missing track file: %s" % path)
                     cur = key
         elif mp is not None:
-            mp.tick()  # watchdog: restarts the feeder thread if it ever dies
+            watchdog(track_path(key, S), vol)  # fall back to MediaPlayer if the PCM player failed or is silent
+            if mp is not None:
+                mp.tick()  # restarts the feeder thread if it ever dies
             if vol != last_vol:
                 last_vol = vol
                 try:

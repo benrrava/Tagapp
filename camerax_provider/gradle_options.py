@@ -70,3 +70,30 @@ def before_apk_build(toolchain):
 
 
 
+
+
+def after_apk_build(toolchain):
+    """python-for-android 2024.01 can't declare a foregroundServiceType on a service. Without
+    android:foregroundServiceType="microphone", Android 11+ hands the TAG service a SILENT microphone
+    (AudioRecord returns zeros), so voice chat sends nothing. Patch the generated manifest here."""
+    import re
+    for path in ('src/main/AndroidManifest.xml', 'AndroidManifest.xml'):
+        if not exists(path):
+            continue
+        with open(path) as f:
+            xml = f.read()
+        if 'foregroundServiceType' in xml:
+            continue
+
+        def add(m):
+            tag = m.group(0)
+            if 'ServiceTagsvc' not in tag:
+                return tag
+            return tag.replace('<service ', '<service android:foregroundServiceType="microphone|mediaPlayback" ', 1)
+        new = re.sub(r'<service\b[^>]*?>', add, xml, flags=re.S)
+        if new != xml:
+            with open(path, 'w') as f:
+                f.write(new)
+            info('TAG: added foregroundServiceType=microphone|mediaPlayback to ServiceTagsvc in ' + path)
+        else:
+            info('TAG: WARNING could not find ServiceTagsvc in ' + path)

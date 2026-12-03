@@ -370,6 +370,8 @@ class TagApp(App):
         self.held = self._pending = False  # a Talk button is held down / a screen rebuild is waiting
         self.svc = None  # background service (music + notification timer) while a game is running
         self.music_err = ""  # why the song isn't playing (shown on the killer's screen)
+        self.svc_music_failed = False  # the service reported it can't play the song: the app plays it itself
+        self._music_mtime = 0
         self.zone = None  # "outside the play area" warning label
         self.vol = 1.0  # current song volume (0-1), lowered in the last minute
         self.up = False  # MQTT connection is established
@@ -866,8 +868,11 @@ class TagApp(App):
         r.add_widget(chip)
         self.zone = L("", 14, AMBER, bold=True, align="center")
         r.add_widget(self.zone)
+        self.vstat = None
         if self.svc:  # voice chat runs inside the background service
             r.add_widget(self.voice_row(killer))
+            self.vstat = L("", 12, MUTED, align="center")  # live voice diagnostics from the service
+            r.add_widget(self.vstat)
         if killer:
             self.kinfo = L("", 14, MUTED, align="center")
             r.add_widget(self.kinfo)
@@ -1275,7 +1280,9 @@ class TagApp(App):
             self._preloaded = False
             return self.audio(None)
         h, me = self.hnow(), S["players"][self.me]
-        if not self._preloaded and not self.svc:
+        self.check_svc_music()
+        self.check_svc_voice()
+        if not self._preloaded and (not self.svc or self.svc_music_failed):
             self.preload_songs(me)
         if self.timer:
             if h < S["start"]:
@@ -1321,6 +1328,17 @@ class TagApp(App):
             except ImportError:  # not on Android: the app plays the music itself
                 return
             try:
+                self.svc_music_failed = False
+                try:
+                    os.remove(os.path.join(self.user_data_dir, "music.json"))
+                except OSError:
+                    pass
+                try:  # the mic permission is only asked together with location; ask again if it was denied
+                    from android.permissions import Permission, request_permissions, check_permission
+                    if not check_permission(Permission.RECORD_AUDIO):
+                        request_permissions([Permission.RECORD_AUDIO])
+                except Exception:
+                    print(traceback.format_exc(), flush=True)
                 self.vmic = "off"  # every game starts with the mic off
                 self.write_ctl()
                 svc = AndroidService("TAG", "Game running")
@@ -1336,6 +1354,49 @@ class TagApp(App):
             except Exception:
                 print(traceback.format_exc(), flush=True)
             self.svc = None
+
+    def check_svc_voice(self):
+        """Show what the service's voice chat is doing: mic level, packets sent / received."""
+        lb = getattr(self, "vstat", None)
+        if not self.svc or lb is None:
+            return
+        try:
+            with open(os.path.join(self.user_data_dir, "voicestat.json")) as f:
+                d = json.load(f)
+        except Exception:
+            lb.text = "voice: service not reporting yet"
+            return
+        t = "voice: %s | mic %s (level %d) | sent %d | received %d | played %d" % (
+            d.get("mqtt", "?"), d.get("mic", "?"), d.get("peak", 0), d.get("sent", 0), d.get("rx", 0), d.get("played", 0))
+        if d.get("err"):
+            t += "\n" + d["err"]
+        if lb.text != t:
+            lb.text = t
+
+    def check_svc_music(self):
+        """Read the music status the background service writes (music.json). If the service can't play the song,
+        the app plays it itself (works with the screen on) and the reason is shown on screen."""
+        if not self.svc:
+            return
+        try:
+            p = os.path.join(self.user_data_dir, "music.json")
+            m = os.path.getmtime(p)
+            if m == self._music_mtime:
+                return
+            self._music_mtime = m
+            with open(p) as f:
+                d = json.load(f)
+        except Exception:
+            return
+        st = d.get("state")
+        if st == "ok":
+            self.music_err = ""
+        elif st == "fallback":
+            self.music_err = "gapless player failed, using basic player: " + d.get("err", "")
+        elif st == "failed":
+            self.music_err = "background music failed, playing in-app: " + d.get("err", "")
+            self.svc_music_failed = True
+            self.cur = None  # let audio() start the song in the app on the next tick
 
     def write_ctl(self):
         """Tell the background service the voice settings (it reads this small file)."""
@@ -1427,7 +1488,7 @@ class TagApp(App):
         s.play()
 
     def audio(self, key):
-        if self.svc:
+        if self.svc and not self.svc_music_failed:
             key = None  # the background service plays the music now
         if key == self.cur:
             return
@@ -1450,7 +1511,7 @@ class TagApp(App):
             if not s:
                 self.music_err = "could not load " + name
                 print("AUDIO:", self.music_err, TRACKS, flush=True)
-            elif self.cur == key and not self.svc:  # still the song we want
+            elif self.cur == key and (not self.svc or self.svc_music_failed):  # still the song we want
                 self.start_song(key, s)
         self.snd[key] = None
         self.load_song(path, loaded)
