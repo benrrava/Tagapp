@@ -340,6 +340,7 @@ VOICE_STATUS = os.path.join(os.path.dirname(CTL), "voicestat.json") if CTL else 
 def write_vstat():
     if not VOICE_STATUS:
         return
+    vstat["t"] = time.time()  # heartbeat: the app treats a status older than a few seconds as "service not running"
     try:
         with open(VOICE_STATUS + ".tmp", "w") as f:
             json.dump(vstat, f)
@@ -407,6 +408,7 @@ def mic_read(rec):
     so the audio can't be read into a bytearray; read into a direct ByteBuffer and copy it out instead."""
     _dbuf.clear()
     n = rec.read(_dbuf, CHUNK_BYTES)
+    vstat["rd"] = n  # last AudioRecord.read() result: bytes read, or a negative Android error code
     if n <= 0:
         return b""
     _dbuf.position(0)
@@ -437,7 +439,7 @@ def guarded(fn):
 def capture_loop():
     AudioRecord = autoclass("android.media.AudioRecord")
     rec = None
-    last_on, logged = 0.0, False
+    last_on, logged, bad = 0.0, False, 0
     while alive:
         read_ctl()
         S, me = my_state()
@@ -462,12 +464,20 @@ def capture_loop():
         if rec is None:
             try:
                 size = max(AudioRecord.getMinBufferSize(RATE, 16, 2), CHUNK_BYTES * 4)
-                rec = AudioRecord(7, RATE, 16, 2, size)  # 7 = VOICE_COMMUNICATION (echo/noise processing)
-                if rec.getState() != 1:  # 1 = STATE_INITIALIZED; anything else is almost always a denied mic permission
+                for src in (7, 1):  # 7 = VOICE_COMMUNICATION (echo/noise processing); 1 = plain MIC if a phone rejects it
+                    rec = AudioRecord(src, RATE, 16, 2, size)
+                    if rec.getState() == 1:  # 1 = STATE_INITIALIZED; anything else is almost always a denied mic permission
+                        break
+                    rec.release()
+                    rec = None
+                if rec is None:
                     raise RuntimeError("microphone not initialised (RECORD_AUDIO permission denied?)")
+                vstat["src"] = src
                 rec.startRecording()
-                logged = False
-                vstat["mic"] = "recording" if rec.getRecordingState() == 3 else "NOT recording"
+                logged, bad = False, 0
+                if rec.getRecordingState() != 3:  # 3 = RECORDSTATE_RECORDING
+                    raise RuntimeError("startRecording() did not start the microphone")
+                vstat["mic"] = "recording"
             except Exception:
                 log("mic failed", traceback.format_exc())
                 if rec is not None:
@@ -482,8 +492,21 @@ def capture_loop():
                 continue
         pcm = mic_read(rec)
         if not pcm:
-            time.sleep(0.05)
+            bad += 1
+            if bad > 20:  # ~1 s of reads that return nothing: the recorder is dead, build a new one
+                vstat["mic"] = "read error %s" % vstat.get("rd")
+                vstat["err"] = "AudioRecord.read returned %s" % vstat.get("rd")
+                try:
+                    rec.stop()
+                    rec.release()
+                except Exception:
+                    pass
+                rec, bad = None, 0
+                time.sleep(1)
+            else:
+                time.sleep(0.05)
             continue
+        bad = 0
         if not logged:  # one-off sanity check in logcat: peak 0 means the mic is silent/blocked
             logged = True
             a = array("h")
@@ -570,6 +593,26 @@ def status_of(S, me, h):
     return "DOWN - show your QR to a healer" if me["down"] else ("RUN" if h < S["rel"] else "SURVIVE")
 
 
+def static_diagnostics():
+    """Facts the app shows on screen so a silent mic / missing music can be traced without logcat."""
+    vstat["sdk"] = SDK
+    try:
+        vstat["perm"] = svc.checkSelfPermission("android.permission.RECORD_AUDIO") == 0  # mic permission as THIS process sees it
+    except Exception:
+        vstat["perm"] = "?"
+    try:
+        vstat["tgt"] = int(svc.getApplicationInfo().targetSdkVersion)
+    except Exception:
+        pass
+    try:  # foregroundServiceType the manifest gives this service: 0 = the manifest patch did not apply; 128 = microphone, 2 = mediaPlayback
+        CN = autoclass("android.content.ComponentName")
+        info = svc.getPackageManager().getServiceInfo(CN(svc.getPackageName(), svc.getClass().getName()), 0)
+        vstat["fgs"] = int(info.getForegroundServiceType())
+    except Exception:
+        vstat["fgs"] = "?"
+    log("diagnostics", {k: vstat.get(k) for k in ("sdk", "tgt", "perm", "fgs")})
+
+
 def main():
     make_channel()
     notify("TAG", "Connecting...")
@@ -583,7 +626,7 @@ def main():
     c.on_connect, c.on_message = on_connect, on_message
     c.connect_async(BROKER, 1883, keepalive=30)
     c.loop_start()
-    global client, alive
+    global client, alive, cur  # cur is assigned further down: without 'global' it is a local and `key != cur` raises UnboundLocalError, which killed the whole service loop the moment a game started
     client = c
     threading.Thread(target=guarded(capture_loop), daemon=True).start()
     threading.Thread(target=guarded(playback_loop), daemon=True).start()
@@ -594,6 +637,7 @@ def main():
     except Exception:
         log("no wifi lock", traceback.format_exc())
 
+    static_diagnostics()
     last = None
     seen_play = False
     last_vol = None
@@ -601,64 +645,74 @@ def main():
     preloading = False
     while True:
         time.sleep(0.25)  # was 1 s: the song can start up to a second late with a 1 s poll
-        vstat["mqtt"] = "connected" if c.is_connected() else "NOT connected"
-        write_vstat()
-        S = st["S"]
-        if not S:
-            continue
-        if not got_state:
-            got_state = True
-            log("first game state received")
-        if S["phase"] == "play":
-            seen_play = True
-        elif seen_play:  # the round ended: the room is back on the lobby screen
-            win = "Killer wins" if S.get("last") == "killer" else "Survivors win"
-            stop_audio()
-            notify("TAG - game over", win)
-            time.sleep(4)
-            break
-        me = S["players"].get(ME)
-        if S["phase"] != "play" or not me:
-            continue
-        h = ms() + OFF
-        killer = me["role"] == "killer"
-        title = "TAG - " + ("you are the KILLER" if killer else "Survivor")
-        text = status_of(S, me, h)
-        if (title, text) != last:  # the countdown ticks by itself; only repost when the status changes
-            last = (title, text)
-            notify(title, text, S["end"] - OFF)
+        try:
+            vstat["mqtt"] = "connected" if c.is_connected() else "NOT connected"
+            S = st["S"]
+            vstat["game"] = ("no state yet" if not S else
+                             "%s%s" % (S.get("phase", "?"), "" if S.get("players", {}).get(ME) else ", me NOT in room"))
+            vstat["ctl"] = ctl["mic"]
+            vstat["song"] = ("none" if mp is None else ("fallback" if isinstance(mp, MediaPlayerSong) else "stream"))
+            write_vstat()
+            if not S:
+                continue
+            if not got_state:
+                got_state = True
+                log("first game state received")
+            if S["phase"] == "play":
+                seen_play = True
+            elif seen_play:  # the round ended: the room is back on the lobby screen
+                win = "Killer wins" if S.get("last") == "killer" else "Survivors win"
+                stop_audio()
+                notify("TAG - game over", win)
+                time.sleep(4)
+                break
+            me = S["players"].get(ME)
+            if S["phase"] != "play" or not me:
+                continue
+            h = ms() + OFF
+            killer = me["role"] == "killer"
+            title = "TAG - " + ("you are the KILLER" if killer else "Survivor")
+            text = status_of(S, me, h)
+            if (title, text) != last:  # the countdown ticks by itself; only repost when the status changes
+                last = (title, text)
+                notify(title, text, S["end"] - OFF)
 
-        # get the songs ready while the countdown runs: this round's songs first (killer theme only for the
-        # killer), then the head of every other song in the tracks folder too
-        if not preloading:
-            preloading = True
-            order = [p for p in (track_path(k, S) for k in (("killer", "lastman") if killer else ("lastman",))) if p]
+            # get the songs ready while the countdown runs: this round's songs first (killer theme only for the
+            # killer), then the head of every other song in the tracks folder too
+            if not preloading:
+                preloading = True
+                order = [p for p in (track_path(k, S) for k in (("killer", "lastman") if killer else ("lastman",))) if p]
 
-            def preload_all(paths):
-                for p in paths:
-                    preload(p)  # one after another: keeps the phone responsive during the countdown
-            threading.Thread(target=preload_all, args=(order,), daemon=True).start()
+                def preload_all(paths):
+                    for p in paths:
+                        preload(p)  # one after another: keeps the phone responsive during the countdown
+                threading.Thread(target=preload_all, args=(order,), daemon=True).start()
 
-        key = "lastman" if (S.get("lm") and h >= S["lm_at"]) else ("killer" if killer and h >= S["rel"] else None)
-        vol = QUIET_VOL if S["end"] - h < QUIET_LAST else 1.0
-        if key != cur:
-            stop_audio()
-            if key:
-                path = track_path(key, S)
-                if path and os.path.isfile(path):
-                    play(key, path, vol)
-                else:
-                    log("track missing for", key, path)
-                    set_music_status("failed", "missing track file: %s" % path)
-                    cur = key
-        elif mp is not None:
-            watchdog(track_path(key, S), vol)
-            if mp is not None and vol != last_vol:
-                last_vol = vol
-                try:
-                    mp.set_volume(vol)
-                except Exception:
-                    pass
+            key = "lastman" if (S.get("lm") and h >= S["lm_at"]) else ("killer" if killer and h >= S["rel"] else None)
+            vol = QUIET_VOL if S["end"] - h < QUIET_LAST else 1.0
+            if key != cur:
+                stop_audio()
+                if key:
+                    path = track_path(key, S)
+                    if path and os.path.isfile(path):
+                        play(key, path, vol)
+                    else:
+                        log("track missing for", key, path)
+                        set_music_status("failed", "missing track file: %s" % path)
+                        cur = key
+            elif mp is not None:
+                watchdog(track_path(key, S), vol)
+                if mp is not None and vol != last_vol:
+                    last_vol = vol
+                    try:
+                        mp.set_volume(vol)
+                    except Exception:
+                        pass
+        except Exception:
+            err = traceback.format_exc()
+            log("main loop error (continuing)", err)
+            vstat["err"] = ("loop: " + err.strip().splitlines()[-1])[-120:]
+            time.sleep(1)
 
     alive = False
     c.loop_stop()

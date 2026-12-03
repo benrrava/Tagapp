@@ -335,13 +335,26 @@ class StreamPreview:
     """Makes a streaming song (streamplayer.StreamSong) look like a Kivy Sound to the preview code."""
 
     def __init__(self, sg):
-        self.sg, self.loop, self.volume, self._cb, self._ev = sg, False, 1.0, None, None
+        self.sg, self.loop, self._vol, self._cb, self._ev = sg, False, 1.0, None, None
+        self.dead = False  # a released stream can't be started again: the owner must open the song afresh
+
+    @property
+    def volume(self):
+        return self._vol
+
+    @volume.setter
+    def volume(self, v):  # the game lowers the song volume in the final minute, also while it plays
+        self._vol = v
+        try:
+            self.sg.set_volume(v)
+        except Exception:
+            pass
 
     def bind(self, on_stop=None, **k):
         self._cb = on_stop
 
     def play(self):
-        self.sg.start(self.volume)
+        self.sg.start(self._vol)
         self._ev = Clock.schedule_interval(self._poll, 0.3)
 
     def _poll(self, dt):  # the song ended by itself (or broke)
@@ -353,6 +366,7 @@ class StreamPreview:
                 self._cb(self)
 
     def stop(self):
+        self.dead = True
         if self._ev:
             self._ev.cancel()
             self._ev = None
@@ -368,6 +382,22 @@ def open_preview_sound(path):
         import streamplayer
         import jnius  # noqa: F401  (Android only)
         sg = streamplayer.StreamSong(path, loop=False)
+        sg.prepare()
+        return StreamPreview(sg)
+    except ImportError:
+        pass
+    except Exception:
+        print(traceback.format_exc(), flush=True)
+    return SoundLoader.load(path)
+
+
+def open_game_sound(path):
+    """Like open_preview_sound, but the song loops: used when the app plays the in-game song itself
+    (the background service is not running, or could not play it). Runs in a background thread."""
+    try:
+        import streamplayer
+        import jnius  # noqa: F401  (Android only)
+        sg = streamplayer.StreamSong(path, loop=True)
         sg.prepare()
         return StreamPreview(sg)
     except ImportError:
@@ -410,6 +440,8 @@ class TagApp(App):
         self.music_err = ""  # why the song isn't playing (shown on the killer's screen)
         self.svc_music_failed = False  # the service reported it can't play the song: the app plays it itself
         self._music_mtime = 0
+        self._svc_t0 = 0  # when the service was started (to tell "still starting" from "not running")
+        self._dead_fb = False  # the in-app song is playing only because the service never reported in
         self.zone = None  # "outside the play area" warning label
         self.vol = 1.0  # current song volume (0-1), lowered in the last minute
         self.up = False  # MQTT connection is established
@@ -432,6 +464,8 @@ class TagApp(App):
         return ms() + self.off
 
     def pub(self, topic, obj, retain=False):
+        if not self.code or not self.c:  # we already left the room: a late timer (e.g. a clock-sync ping) has nowhere to go
+            return
         self.c.publish(PFX + self.code + topic, json.dumps(obj), qos=1, retain=retain)
 
     def send(self, **m):
@@ -1365,10 +1399,12 @@ class TagApp(App):
                 return
             try:
                 self.svc_music_failed = False
-                try:
-                    os.remove(os.path.join(self.user_data_dir, "music.json"))
-                except OSError:
-                    pass
+                for fn in ("music.json", "voicestat.json"):  # old status files must not pass for a live service
+                    try:
+                        os.remove(os.path.join(self.user_data_dir, fn))
+                    except OSError:
+                        pass
+                self._svc_t0, self._dead_fb = time.time(), False
                 try:  # the mic permission is only asked together with location; ask again if it was denied
                     from android.permissions import Permission, request_permissions, check_permission
                     if not check_permission(Permission.RECORD_AUDIO):
@@ -1391,19 +1427,44 @@ class TagApp(App):
                 print(traceback.format_exc(), flush=True)
             self.svc = None
 
-    def check_svc_voice(self):
-        """Show what the service's voice chat is doing: mic level, packets sent / received."""
-        lb = getattr(self, "vstat", None)
-        if not self.svc or lb is None:
-            return
+    def svc_report(self):
+        """The service's latest status, or None if it isn't reporting (never started, crashed, or killed)."""
         try:
             with open(os.path.join(self.user_data_dir, "voicestat.json")) as f:
                 d = json.load(f)
+            if time.time() - d.get("t", 0) < 4:  # the service rewrites it four times a second
+                return d
         except Exception:
-            lb.text = "voice: service not reporting yet"
+            pass
+        return None
+
+    def check_svc_voice(self):
+        """Watch the background service: show what its voice chat is doing, and if it isn't running at all, play the
+        song in the app instead of leaving the game silent."""
+        if not self.svc:
             return
-        t = "voice: %s | mic %s (level %d) | sent %d | received %d | played %d" % (
-            d.get("mqtt", "?"), d.get("mic", "?"), d.get("peak", 0), d.get("sent", 0), d.get("rx", 0), d.get("played", 0))
+        d = self.svc_report()
+        lb = getattr(self, "vstat", None)
+        if d is None:
+            waited = time.time() - self._svc_t0
+            if waited > 10 and not self.svc_music_failed:  # python startup in the service takes a few seconds
+                self.svc_music_failed = self._dead_fb = True
+                self.music_err = "background service is not running, playing the song in-app"
+                self.cur = None  # let audio() start the song here on the next tick
+            if lb is not None:
+                lb.text = "voice: background service not running (%ds)" % waited
+            return
+        if self._dead_fb:  # it came up after all: hand the song back to it
+            self._dead_fb = self.svc_music_failed = False
+            self.music_err = ""
+        if lb is None:
+            return
+        t = "voice: %s | game %s | mic %s (level %d) | sent %d | received %d | played %d" % (
+            d.get("mqtt", "?"), d.get("game", "?"), d.get("mic", "?"), d.get("peak", 0), d.get("sent", 0),
+            d.get("rx", 0), d.get("played", 0))
+        t += "\nmic permission %s | read %s | button %s | song %s | sdk %s/%s | fgs type %s" % (
+            d.get("perm", "?"), d.get("rd", "?"), d.get("ctl", "?"), d.get("song", "?"), d.get("sdk", "?"),
+            d.get("tgt", "?"), d.get("fgs", "?"))
         if d.get("err"):
             t += "\n" + d["err"]
         if lb.text != t:
@@ -1496,7 +1557,7 @@ class TagApp(App):
                 self.snd[path] = s
             for f in self._load_cbs.pop(path, []):
                 f(s)
-        self.bg_load(path, done)
+        self.bg_load(path, done, open_game_sound)
 
     def song_path(self, key):
         if key == "lastman":
@@ -1528,8 +1589,12 @@ class TagApp(App):
             key = None  # the background service plays the music now
         if key == self.cur:
             return
-        if self.cur and self.snd.get(self.cur):
-            self.snd[self.cur].stop()
+        old = self.snd.get(self.cur) if self.cur else None
+        if old:
+            old.stop()
+            if isinstance(old, StreamPreview):
+                for k in [k for k, v in self.snd.items() if v is old]:
+                    del self.snd[k]
         self.cur = key
         if not key:
             return
