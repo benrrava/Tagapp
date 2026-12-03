@@ -442,6 +442,10 @@ class TagApp(App):
         self._music_mtime = 0
         self._svc_t0 = 0  # when the service was started (to tell "still starting" from "not running")
         self._dead_fb = False  # the in-app song is playing only because the service never reported in
+        self._join_ext = False  # the join timeout was already extended once (still connecting / app was paused)
+        self._entered = False  # subscribed to the room topics (the join message can be sent)
+        self._resumed_at = 0  # when the app last came back from a pause (permission dialogs pause it)
+        self.net = None  # "server: connected" label on the home screen
         self.zone = None  # "outside the play area" warning label
         self.vol = 1.0  # current song volume (0-1), lowered in the last minute
         self.up = False  # MQTT connection is established
@@ -511,6 +515,7 @@ class TagApp(App):
 
     def enter_room(self):
         c = self.c
+        self._entered = True
         c.subscribe([(PFX + self.code + "/state", 1), (PFX + self.code + "/m", 1)])
         if self.host:
             c.subscribe(PFX + self.code + "/h", 1)
@@ -584,6 +589,7 @@ class TagApp(App):
         Clock.schedule_once(lambda dt: self.start_gps(), 0.5)  # after the first frame, so the dialog can show
 
     def on_resume(self):  # e.g. back from system settings after enabling location
+        self._resumed_at = time.time()
         self.start_gps()
         return True
 
@@ -787,8 +793,11 @@ class TagApp(App):
                   L("Killer vs survivors, in real life.", 15, MUTED, align="center"), Widget(),
                   nbox, B("Host a room", self.do_host),
                   L("or join a room", 13, MUTED, align="center"),
-                  cbox, B("Join room", self.do_join, kind="secondary"), Widget()):
+                  cbox, B("Join room", self.do_join, kind="secondary")):
             r.add_widget(w)
+        self.net = L("", 12, MUTED, align="center")  # is the phone connected to the game server?
+        r.add_widget(self.net)
+        r.add_widget(Widget())
 
     def do_host(self, *a):
         self.S = {"phase": "lobby", "players": {}, "lm": False, "lm_at": 0,
@@ -814,15 +823,44 @@ class TagApp(App):
             threading.Thread(target=self.host_loop, daemon=True).start()
         else:
             self.msg("Joining...")
-            Clock.schedule_once(self.join_timeout, 10)
+            self._join_ext, self._entered = False, False
+            Clock.schedule_once(self.join_timeout, 12)
+            Clock.schedule_interval(self.rejoin, 2)  # the host ignores repeats, so a lost join message just gets resent
         if self.up:
             self.enter_room()
 
+    def rejoin(self, dt):
+        """Joiner: resend the join message every 2 s until the host's state lists us (a lost one used to mean a timeout)."""
+        if not self.code or self.host or (self.S and self.me in self.S["players"]):
+            return False  # joined (or gave up): stop repeating
+        if self.up and self._entered:
+            self.send(t="join", n=self.pname)
+
     def join_timeout(self, dt):
-        if self.code and not self.host and (not self.S or self.me not in self.S["players"]):
-            self.code = self.S = self._last = None
-            self.home()
-            self.cd.hint_text, self.cd.hint_text_color = "Room not found - check the code", AMBER
+        if not self.code or self.host or (self.S and self.me in self.S["players"]):
+            return  # joined, or already left
+        # Not joined yet. Don't blame the code if the time went elsewhere: permission dialogs pause the app (and its
+        # clock) for as long as they are open, and a slow connection may still be coming up.
+        if not self._join_ext and (not self.up or time.time() - self._resumed_at < 15):
+            self._join_ext = True
+            return Clock.schedule_once(self.join_timeout, 12)
+        S = self.S
+        if not self.up:
+            why = "Can't reach the game server - check your internet"
+        elif S and S.get("phase") != "lobby":
+            why = "That game has already started"
+        elif S:
+            why = "The host isn't answering - is the host's app open?"
+        else:
+            why = "Room not found - check the code"
+        try:
+            self.send(t="leave")  # in case the host did hear us: don't leave a ghost player in its lobby
+        except Exception:
+            pass
+        with self.lock:
+            self._reset_room()
+        self.home()
+        self.cd.hint_text, self.cd.hint_text_color = why, AMBER
 
     def render(self):
         with self.lock:
@@ -1137,6 +1175,7 @@ class TagApp(App):
     def _reset_room(self):
         """Forget the current room (the caller then shows the home screen)."""
         Clock.unschedule(self.join_timeout)
+        Clock.unschedule(self.rejoin)
         self.stop_preview()
         with self.lock:
             try:
@@ -1342,6 +1381,10 @@ class TagApp(App):
 
     # ---------- timers + audio ----------
     def tick(self, dt):
+        if self.net is not None and self.net.parent is self.root:
+            t, c = ("server: connected", GREEN) if self.up else ("server: connecting... (no connection yet)", AMBER)
+            if self.net.text != t:
+                self.net.text, self.net.color = t, c
         S = self.S
         if not S:
             return
