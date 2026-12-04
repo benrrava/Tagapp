@@ -852,7 +852,7 @@ class TagApp(App):
         elif S:
             why = "The host isn't answering - is the host's app open?"
         else:
-            why = "Room not found - check the code"
+            why = "Room not found - check the code, and that the host phone says 'server: connected'"
         try:
             self.send(t="leave")  # in case the host did hear us: don't leave a ghost player in its lobby
         except Exception:
@@ -873,6 +873,8 @@ class TagApp(App):
             self.write_ctl()
         S, r = self.S, self.root
         r.clear_widgets()
+        self.net = L("", 11, MUTED, align="center")  # live connection line (host: "nobody can join" if it drops)
+        r.add_widget(self.net)
         self.timer = self.status = self.rad = self.kinfo = self.zone = None
         me = S["players"].get(self.me)
         if self._ph == "play" and S["phase"] != "play":  # round ended: close map/scanner popups
@@ -1382,7 +1384,16 @@ class TagApp(App):
     # ---------- timers + audio ----------
     def tick(self, dt):
         if self.net is not None and self.net.parent is self.root:
-            t, c = ("server: connected", GREEN) if self.up else ("server: connecting... (no connection yet)", AMBER)
+            try:
+                up = bool(self.c and self.c.is_connected())
+            except Exception:
+                up = self.up
+            if up:
+                t, c = "server: connected", GREEN
+            elif self.host:
+                t, c = "server: NOT connected - nobody can join this room", RED_T
+            else:
+                t, c = "server: connecting... (no connection yet)", AMBER
             if self.net.text != t:
                 self.net.text, self.net.color = t, c
         S = self.S
