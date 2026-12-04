@@ -370,6 +370,62 @@ def tile_probe(cb):
     threading.Thread(target=run, daemon=True).start()
 
 
+class MPStream:
+    """Plain android.media.MediaPlayer with the same small API as streamplayer.StreamSong (start / set_volume /
+    release / done / failed / progress). Opening a long song is slow, so it all happens in its own thread."""
+
+    def __init__(self, path, loop=False):
+        self.path, self.loop, self.vol = path, loop, 1.0
+        self.mp, self.done, self.failed, self.error, self._rel = None, False, False, "", False
+
+    def start(self, vol):
+        self.vol = vol
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        mp = None
+        try:
+            from jnius import autoclass
+            mp = self.mp = autoclass("android.media.MediaPlayer")()
+            mp.setDataSource(self.path)
+            mp.prepare()
+            if self._rel:
+                return
+            mp.setLooping(bool(self.loop))
+            mp.setVolume(self.vol, self.vol)
+            mp.start()
+            while not self._rel:
+                time.sleep(0.3)
+                if not mp.isPlaying():
+                    self.done = True
+                    break
+        except Exception:
+            self.failed, self.error = True, traceback.format_exc()
+            print(self.error, flush=True)
+        finally:
+            self.mp = None
+            if mp is not None:
+                for fn in ("stop", "release"):
+                    try:
+                        getattr(mp, fn)()
+                    except Exception:
+                        pass
+
+    def set_volume(self, vol):
+        self.vol = vol
+        try:
+            if self.mp is not None:
+                self.mp.setVolume(vol, vol)
+        except Exception:
+            pass
+
+    def progress(self):
+        return 1
+
+    def release(self):
+        self._rel = True
+
+
 class StreamPreview:
     """Makes a streaming song (streamplayer.StreamSong) look like a Kivy Sound to the preview code."""
 
@@ -394,10 +450,25 @@ class StreamPreview:
 
     def play(self):
         self.sg.start(self._vol)
+        self._t0, self._checked, self._fell = time.time(), False, isinstance(self.sg, MPStream)
         self._ev = Clock.schedule_interval(self._poll, 0.3)
 
-    def _poll(self, dt):  # the song ended by itself (or broke)
-        if self.sg.done or self.sg.failed:
+    def _poll(self, dt):
+        if self.dead:
+            return False
+        sg = self.sg
+        broken = sg.failed
+        if not broken and not self._fell and not self._checked and time.time() - self._t0 > 3:
+            self._checked = True  # same check as the background service: is the speaker really moving?
+            broken = sg.progress() <= 0
+        if broken and not self._fell:  # streaming doesn't work for this song: play it with MediaPlayer instead
+            self._fell = True
+            print("preview: streaming failed, using MediaPlayer:", getattr(sg, "error", "silent"), flush=True)
+            threading.Thread(target=sg.release, daemon=True).start()
+            self.sg = MPStream(sg.path, loop=getattr(sg, "loop", False))  # keep looping if it was a looping song
+            self.sg.start(self._vol)
+            return
+        if sg.done or sg.failed:  # the song ended by itself (or broke)
             if self._ev:
                 self._ev.cancel()
             self._ev = None
@@ -427,6 +498,10 @@ def open_preview_sound(path):
         pass
     except Exception:
         print(traceback.format_exc(), flush=True)
+        try:  # streaming can't open it: MediaPlayer plays more kinds of files
+            return StreamPreview(MPStream(path, loop=False))
+        except Exception:
+            print(traceback.format_exc(), flush=True)
     return SoundLoader.load(path)
 
 
@@ -443,6 +518,10 @@ def open_game_sound(path):
         pass
     except Exception:
         print(traceback.format_exc(), flush=True)
+        try:  # streaming can't open it: MediaPlayer plays more kinds of files
+            return StreamPreview(MPStream(path, loop=True))
+        except Exception:
+            print(traceback.format_exc(), flush=True)
     return SoundLoader.load(path)
 
 
@@ -713,6 +792,7 @@ class TagApp(App):
         so a sound problem can never break the game."""
         path = sfx_path(name)
         if not path:
+            self.sfx_err = "sfx/%s.* not found in the app" % name
             return
         try:
             import streamplayer
@@ -743,17 +823,24 @@ class TagApp(App):
                     src.close()
             rate, ch, pcm = cache[name]
             if not pcm:
-                return
+                raise RuntimeError("decoded 0 bytes from " + os.path.basename(path))
             from jnius import autoclass
             AudioTrack = autoclass("android.media.AudioTrack")
             cfg = 4 if ch == 1 else 12  # CHANNEL_OUT_MONO / CHANNEL_OUT_STEREO
             size = max(AudioTrack.getMinBufferSize(rate, cfg, 2), len(pcm))  # big enough to hold the whole beep
             track = AudioTrack(3, rate, cfg, 2, size, 1)  # STREAM_MUSIC, 16-bit PCM, MODE_STREAM
-            track.write(bytearray(pcm), 0, len(pcm))
+            n = track.write(bytearray(pcm), 0, len(pcm))
+            if n is None or n <= 0:
+                raise RuntimeError("AudioTrack.write returned %s (state %s)" % (n, track.getState()))
+            track.setVolume(1.0)
             track.play()
             time.sleep(len(pcm) / float(rate * ch * 2) + 0.3)
+            self.sfx_err = ""
         except Exception:
-            print(traceback.format_exc(), flush=True)
+            err = traceback.format_exc()
+            print(err, flush=True)
+            self.sfx_err = err.strip().splitlines()[-1][:120]
+            self._play_sfx_mediaplayer(path)  # second try: plain MediaPlayer
         finally:
             if track is not None:
                 for fn in ("stop", "release"):
@@ -762,6 +849,29 @@ class TagApp(App):
                     except Exception:
                         pass
             lock.release()
+
+    def _play_sfx_mediaplayer(self, path):
+        mp = None
+        try:
+            from jnius import autoclass
+            mp = autoclass("android.media.MediaPlayer")()
+            mp.setDataSource(path)
+            mp.prepare()
+            mp.setVolume(1.0, 1.0)
+            mp.start()
+            time.sleep(mp.getDuration() / 1000.0 + 0.3)
+            self.sfx_err = ""
+        except Exception:
+            err = traceback.format_exc()
+            print(err, flush=True)
+            self.sfx_err = (getattr(self, "sfx_err", "") + " | MP: " + err.strip().splitlines()[-1])[:200]
+        finally:
+            if mp is not None:
+                for fn in ("stop", "release"):
+                    try:
+                        getattr(mp, fn)()
+                    except Exception:
+                        pass
 
     def _play_sfx_kivy(self, name, path):  # desktop
         cache = self.__dict__.setdefault("_sfx", {})
@@ -820,6 +930,8 @@ class TagApp(App):
                     self.kinfo.text = txt
         elif self.rad and not me["down"]:
             txt = radar_markup(self.radar_text(h))
+            if getattr(self, "sfx_err", ""):
+                txt += "\n[size=12sp]beep problem: %s[/size]" % self.sfx_err.replace("[", "(").replace("]", ")")
             if self.rad.text != txt:
                 self.rad.text = txt
 
