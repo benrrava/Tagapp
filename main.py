@@ -472,6 +472,7 @@ class TagApp(App):
         self.lock = threading.RLock()  # host state is touched by the MQTT thread and the UI thread
         self.S = self.me = self.code = self.tok = None
         self.host, self.off, self.best, self.cur = False, 0, 1e9, None
+        self._ctl_lock = threading.Lock()
         self.samples = []  # recent clock-sync samples (time, round trip, offset); the lowest round trip wins
         self.timer = self.status = None
         self.track = self.lm = None
@@ -699,9 +700,12 @@ class TagApp(App):
             return
         f = self.fresh_fix()
         self.kpos = {"d": dist_m(f, (m["la"], m["lo"])) if f else None, "at": ms()}
-        me = self.S["players"].get(self.me)
-        if me and me["role"] != "killer" and not me["down"]:  # only survivors who can see the radar hear it
-            self.play_sfx("radar_beep")
+        try:
+            me = self.S["players"].get(self.me)
+            if me and me["role"] != "killer" and not me["down"]:  # only survivors who can see the radar hear it
+                self.play_sfx("radar_beep")
+        except Exception:  # a sound problem must never take the game down
+            print(traceback.format_exc(), flush=True)
 
     def play_sfx(self, name):
         """Play sfx/<name>.* once. The file is loaded in the background the first time, then reused;
@@ -791,10 +795,9 @@ class TagApp(App):
         elif S["phase"] == "play":
             if t == "down" and p["role"] == "surv" and not p["down"]:
                 p["down"] = 1
-                c = self.rs_pc(i)
-                c["downs"] += 1
-                c["fell"] = self.rs_now()
-                c.setdefault("first", c["fell"])
+                c = self.rs_add(i, "downs", fell=self.rs_now())
+                if c is not None:
+                    c.setdefault("first", c["fell"])
                 self.rs_event("%s was downed" % p["n"])
                 if (S.get("sreq") or {}).get("by") == i:  # a downed stunner can't stun
                     S["sreq"] = None
@@ -812,8 +815,8 @@ class TagApp(App):
                 if p["cls"] == "healer" and not p["used"] and not p["down"] and tid:
                     pl[tid]["down"], p["used"] = 0, 1
                     self.toks.pop(tid, None)
-                    self.rs_pc(i)["saves"] += 1
-                    self.rs_pc(tid)["fell"] = None
+                    self.rs_add(i, "saves")
+                    self.rs_add(tid, "revived", fell=None)
                     self.rs_event("%s revived %s" % (p["n"], pl[tid]["n"]))
             elif t == "stun_req":  # a stunner asks to stun; nothing happens until the killer accepts
                 if (p["role"] == "surv" and p["cls"] == "stunner" and not p["used"] and not p["down"]
@@ -826,7 +829,7 @@ class TagApp(App):
                     if b and not b["used"] and not b["down"]:
                         b["used"] = 1
                         S["stun"]["until"] = ms() + 5000
-                        self.rs_pc(req["by"])["stuns"] += 1
+                        self.rs_add(req["by"], "stuns")
                         self.rs_event("%s stunned the killer" % b["n"])
                     S["sreq"] = None
             self.check()
@@ -840,7 +843,10 @@ class TagApp(App):
         if lm and not S["lm"]:
             S["lm_at"] = ms() + 3000  # everyone starts the track at this host-clock time
             self.rs_event("%s is the last survivor" % alive[0]["n"])
-            self.rs_x()["lm"] = alive[0]["n"]
+            try:
+                self.rs_x()["lm"] = alive[0]["n"]
+            except Exception:
+                print(traceback.format_exc(), flush=True)
         S["lm"] = lm
         if not alive:
             self.end_round("killer")
@@ -860,9 +866,23 @@ class TagApp(App):
         return int(max(0, ms() - rel) / 1000) if rel else 0
 
     def rs_event(self, text):
-        ev = self.rs_x()["ev"]
-        if len(ev) < 40:  # the stats travel with the room state: keep them small
-            ev.append([self.rs_now(), text])
+        try:
+            ev = self.rs_x()["ev"]
+            if len(ev) < 40:  # the stats travel with the room state: keep them small
+                ev.append([self.rs_now(), text])
+        except Exception:  # stats are a bonus: they must never break the game
+            print(traceback.format_exc(), flush=True)
+
+    def rs_add(self, i, key, n=1, **sets):
+        """Add n to one of a player's round counters (and set any other fields), never raising."""
+        try:
+            c = self.rs_pc(i)
+            c[key] = c.get(key, 0) + n if n else c.get(key)
+            for k, v in sets.items():
+                c[k] = v
+            return c
+        except Exception:
+            print(traceback.format_exc(), flush=True)
 
     def build_stats(self, why):
         S, x = self.S, self.rs_x()
@@ -882,7 +902,11 @@ class TagApp(App):
     def end_round(self, win, why=""):
         """Round over: everybody goes back to the room screen (lobby), keeping their class and the play area."""
         S = self.S
-        S["rstats"] = self.build_stats(why)
+        try:
+            S["rstats"] = self.build_stats(why)
+        except Exception:  # the end screen then just shows the verdict
+            print(traceback.format_exc(), flush=True)
+            S["rstats"] = None
         self._rs = None
         S.update(phase="lobby", last=win, lm=False, lm_at=0, sreq=None, stun={"until": 0}, start=0, rel=0, end=0)
         self.toks.clear()
@@ -1799,11 +1823,12 @@ class TagApp(App):
     def write_ctl(self):
         """Tell the background service the voice + song settings (it reads this small file)."""
         try:
-            p = os.path.join(self.user_data_dir, "voice.json")
-            with open(p + ".tmp", "w") as f:
-                json.dump({"mic": self.vmic, "hear": self.vhear, "song": self.song_on, "song_vol": self.song_vol,
-                           "vgain": self.voice_gain, "off": self.off}, f)
-            os.replace(p + ".tmp", p)
+            with self._ctl_lock:  # the UI thread and the clock-sync thread both write this file: one at a time
+                p = os.path.join(self.user_data_dir, "voice.json")
+                with open(p + ".tmp", "w") as f:
+                    json.dump({"mic": self.vmic, "hear": self.vhear, "song": self.song_on, "song_vol": self.song_vol,
+                               "vgain": self.voice_gain, "off": self.off}, f)
+                os.replace(p + ".tmp", p)
         except Exception:
             print(traceback.format_exc(), flush=True)
 

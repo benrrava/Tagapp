@@ -370,9 +370,9 @@ def read_ctl():
     try:
         m = os.path.getmtime(CTL)
         if m != _ctl_mtime[0]:
-            _ctl_mtime[0] = m
             with open(CTL) as f:
                 d = json.load(f)
+            _ctl_mtime[0] = m  # only once it parsed: a half-written file is simply read again next time
             ctl["mic"], ctl["hear"] = d.get("mic", "off"), bool(d.get("hear", True))
             ctl["song"] = bool(d.get("song", True))  # the player's own "song on/off" switch
             ctl["song_vol"] = max(0.0, min(1.0, float(d.get("song_vol", 1.0))))  # song volume slider
@@ -452,7 +452,7 @@ def guarded(fn):
 def capture_loop():
     AudioRecord = autoclass("android.media.AudioRecord")
     rec = None
-    last_on, logged, bad = 0.0, False, 0
+    last_on, logged, bad, zero_run = 0.0, False, 0, 0
     while alive:
         read_ctl()
         S, me = my_state()
@@ -487,7 +487,7 @@ def capture_loop():
                     raise RuntimeError("microphone not initialised (RECORD_AUDIO permission denied?)")
                 vstat["src"] = src
                 rec.startRecording()
-                logged, bad = False, 0
+                logged, bad, zero_run = False, 0, 0
                 if rec.getRecordingState() != 3:  # 3 = RECORDSTATE_RECORDING
                     raise RuntimeError("startRecording() did not start the microphone")
                 vstat["mic"] = "recording"
@@ -528,6 +528,7 @@ def capture_loop():
         a2 = array("h")
         a2.frombytes(pcm[: len(pcm) // 2 * 2])
         vstat["peak"] = max((abs(v) for v in a2), default=0)  # 0 all the time = the phone gives this service a silent mic
+        zero_run = zero_run + 1 if vstat["peak"] == 0 else 0
         # push-to-talk: everything is sent while the Talk button is held
         try:
             info = client.publish(PFX + CODE + ("/vt" if mic == "team" else "/va"),
@@ -538,6 +539,15 @@ def capture_loop():
                 vstat["err"] = "publish failed rc=%s (not connected to the broker?)" % info.rc
         except Exception:
             vstat["err"] = traceback.format_exc().strip().splitlines()[-1][-120:]
+        if zero_run >= 80:  # ~8 s of pure digital silence while talking: Android has probably muted this recorder
+            log("mic silent for 8 s, building a new recorder")  # (what pressing the button off and on again used to fix)
+            vstat["rebuilt"] = vstat.get("rebuilt", 0) + 1
+            try:
+                rec.stop()
+                rec.release()
+            except Exception:
+                pass
+            rec, zero_run = None, 0
     if rec is not None:
         try:
             rec.stop()
@@ -581,11 +591,19 @@ def playback_loop():
                 size = max(AudioTrack.getMinBufferSize(RATE, 4, 2), CHUNK_BYTES * 3)
                 track = AudioTrack(3, RATE, 4, 2, size, 1)  # STREAM_MUSIC, mono, 16-bit, MODE_STREAM
                 track.play()
-            track.write(bytearray(mixed), 0, len(mixed))  # blocks until buffered: this paces playback
+            elif track.getPlayState() != 3:  # 3 = PLAYSTATE_PLAYING: Android paused it (audio focus, headset...)
+                track.play()
+            wrote = track.write(bytearray(mixed), 0, len(mixed))  # blocks until buffered: this paces playback
+            if wrote is not None and wrote < 0:  # Java reports a dead track (e.g. audio route changed) as a negative number
+                raise RuntimeError("AudioTrack.write returned %s" % wrote)
         except Exception:
             log("playback failed", traceback.format_exc())
+            try:
+                track.release()
+            except Exception:
+                pass
             track = None
-            time.sleep(1)
+            time.sleep(0.2)
     if track is not None:
         try:
             track.stop()
@@ -638,7 +656,8 @@ def main():
 
     c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
     c.on_connect, c.on_message = on_connect, on_message
-    c.connect_async(BROKER, 1883, keepalive=30)
+    c.reconnect_delay_set(min_delay=1, max_delay=4)  # paho's default backs off up to 2 minutes of silence
+    c.connect_async(BROKER, 1883, keepalive=20)
     c.loop_start()
     global client, alive, cur  # cur is assigned further down: without 'global' it is a local and `key != cur` raises UnboundLocalError, which killed the whole service loop the moment a game started
     client = c
