@@ -235,6 +235,11 @@ def ms():
     return time.time() * 1000
 
 
+def fmt_t(sec):
+    """Seconds -> mm:ss."""
+    return "%02d:%02d" % divmod(int(max(0, sec or 0)), 60)
+
+
 def dist_m(a, b):
     """Distance in metres between two (lat, lon, ...) points."""
     la1, lo1, la2, lo2 = radians(a[0]), radians(a[1]), radians(b[0]), radians(b[1])
@@ -459,6 +464,7 @@ class TagApp(App):
         self.track = self.lm = None
         self._lm_sent = 0
         self.snd = {}
+        self._rs = None  # host only: this round's stats (downs, saves, timeline) for the end screen
         self.toks = {}
         self._last = None
         self.fix = None  # latest own GPS fix: (lat, lon, accuracy, local ms)
@@ -749,6 +755,11 @@ class TagApp(App):
         elif S["phase"] == "play":
             if t == "down" and p["role"] == "surv" and not p["down"]:
                 p["down"] = 1
+                c = self.rs_pc(i)
+                c["downs"] += 1
+                c["fell"] = self.rs_now()
+                c.setdefault("first", c["fell"])
+                self.rs_event("%s was downed" % p["n"])
                 if (S.get("sreq") or {}).get("by") == i:  # a downed stunner can't stun
                     S["sreq"] = None
                 while True:  # unique 4-digit code among downed players
@@ -765,6 +776,9 @@ class TagApp(App):
                 if p["cls"] == "healer" and not p["used"] and not p["down"] and tid:
                     pl[tid]["down"], p["used"] = 0, 1
                     self.toks.pop(tid, None)
+                    self.rs_pc(i)["saves"] += 1
+                    self.rs_pc(tid)["fell"] = None
+                    self.rs_event("%s revived %s" % (p["n"], pl[tid]["n"]))
             elif t == "stun_req":  # a stunner asks to stun; nothing happens until the killer accepts
                 if (p["role"] == "surv" and p["cls"] == "stunner" and not p["used"] and not p["down"]
                         and not S.get("sreq")):
@@ -776,6 +790,8 @@ class TagApp(App):
                     if b and not b["used"] and not b["down"]:
                         b["used"] = 1
                         S["stun"]["until"] = ms() + 5000
+                        self.rs_pc(req["by"])["stuns"] += 1
+                        self.rs_event("%s stunned the killer" % b["n"])
                     S["sreq"] = None
             self.check()
         self.pub_state()
@@ -787,13 +803,51 @@ class TagApp(App):
         lm = len(sv) >= 2 and len(alive) == 1
         if lm and not S["lm"]:
             S["lm_at"] = ms() + 3000  # everyone starts the track at this host-clock time
+            self.rs_event("%s is the last survivor" % alive[0]["n"])
+            self.rs_x()["lm"] = alive[0]["n"]
         S["lm"] = lm
         if not alive:
             self.end_round("killer")
 
-    def end_round(self, win):
+    # ---------- round stats (host) ----------
+    def rs_x(self):
+        if self._rs is None:
+            self._rs = {"pc": {}, "ev": [], "lm": None}
+        return self._rs
+
+    def rs_pc(self, i):
+        return self.rs_x()["pc"].setdefault(i, {"downs": 0, "saves": 0, "stuns": 0, "fell": None})
+
+    def rs_now(self):
+        """Seconds since the killer was released."""
+        rel = self.S.get("rel") or 0
+        return int(max(0, ms() - rel) / 1000) if rel else 0
+
+    def rs_event(self, text):
+        ev = self.rs_x()["ev"]
+        if len(ev) < 40:  # the stats travel with the room state: keep them small
+            ev.append([self.rs_now(), text])
+
+    def build_stats(self, why):
+        S, x = self.S, self.rs_x()
+        pl = S["players"]
+        kid = next((i for i, p in pl.items() if p["role"] == "killer"), None)
+        surv = []
+        for i, p in pl.items():
+            if p["role"] != "surv":
+                continue
+            c = x["pc"].get(i, {})
+            surv.append({"id": i, "n": p["n"], "cls": p["cls"], "down": p["down"], "fell": c.get("fell"),
+                         "first": c.get("first"), "downs": c.get("downs", 0), "saves": c.get("saves", 0),
+                         "stuns": c.get("stuns", 0)})
+        return {"why": why, "dur": min(self.rs_now(), 900), "kid": kid, "killer": pl[kid]["n"] if kid else "",
+                "surv": surv, "ev": x["ev"], "lm": x["lm"]}
+
+    def end_round(self, win, why=""):
         """Round over: everybody goes back to the room screen (lobby), keeping their class and the play area."""
         S = self.S
+        S["rstats"] = self.build_stats(why)
+        self._rs = None
         S.update(phase="lobby", last=win, lm=False, lm_at=0, sreq=None, stun={"until": 0}, start=0, rel=0, end=0)
         self.toks.clear()
         for p in S["players"].values():
@@ -808,7 +862,7 @@ class TagApp(App):
             S["sreq"] = None
         if p and S["phase"] == "play":
             if p["role"] == "killer":
-                self.end_round("survivors")
+                self.end_round("survivors", "left")
             else:
                 self.check()
 
@@ -824,7 +878,7 @@ class TagApp(App):
                 with self.lock:
                     S = self.S
                     if S and S["phase"] == "play" and ms() > S["end"]:
-                        self.end_round("survivors")
+                        self.end_round("survivors", "time")
                         self.pub_state()
             except Exception:
                 print(traceback.format_exc(), flush=True)
@@ -838,7 +892,8 @@ class TagApp(App):
         for i, p in S["players"].items():
             p["role"] = "killer" if i == k else "surv"
         t = ms() + 4000
-        S.update(phase="play", last=None, start=t, rel=t + 20000, end=t + 900000)
+        self._rs = None
+        S.update(phase="play", last=None, rstats=None, start=t, rel=t + 20000, end=t + 900000)
         self.check()
         self.pub_state()
 
@@ -972,6 +1027,93 @@ class TagApp(App):
         bar.add_widget(L(title, 12, color, bold=True, align="right", fill=True))
         return bar
 
+    def end_screen(self, col, S, last):
+        """The results of the round that just ended: verdict, numbers, who made it, awards and a timeline."""
+        killer_won = last == "killer"
+        st = S.get("rstats")
+        accent = RED_T if killer_won else GREEN
+        hero = Card(padding=[dp(16), dp(14)], spacing=dp(4))
+        hero.add_widget(cap("Round over"))
+        hero.add_widget(L("KILLER WINS" if killer_won else "SURVIVORS WIN", 32, accent, bold=True, align="center"))
+        why = (st or {}).get("why")
+        hero.add_widget(L("Every survivor was caught." if killer_won else
+                          "The killer left the room." if why == "left" else
+                          "Time ran out before the killer got everyone.", 14, MUTED, align="center"))
+        if not st:  # a host on an older version sends no stats
+            return col.add_widget(hero)
+        if st.get("kid") == self.me:
+            role = "You were the killer"
+        elif any(p["id"] == self.me for p in st["surv"]):
+            role = "You were a survivor"
+        else:
+            role = ""
+        if role:
+            hero.add_widget(L(role, 13, TEXT, bold=True, align="center"))
+        col.add_widget(hero)
+
+        surv = st["surv"]
+        tiles = BoxLayout(size_hint_y=None, height=dp(78), spacing=dp(8))
+        for big, small in ((fmt_t(st["dur"]), "hunt time"),
+                           (str(sum(p["downs"] for p in surv)), "downs"),
+                           (str(sum(p["saves"] for p in surv)), "saves"),
+                           (str(sum(p["stuns"] for p in surv)), "stuns")):
+            t = Card(fit=False, padding=[dp(6), dp(8)], spacing=dp(2))
+            t.add_widget(L(big, 24, bold=True, align="center", fill=True))
+            t.add_widget(L(small.upper(), 10, MUTED, bold=True, align="center", fill=True, size_hint_y=None, height=dp(14)))
+            tiles.add_widget(t)
+        col.add_widget(tiles)
+
+        col.add_widget(cap("Killer: " + (st["killer"] or "-")))
+        card = Card(padding=[dp(16), dp(10)], spacing=dp(6))
+        card.add_widget(cap("Survivors"))
+        for p in sorted(surv, key=lambda p: (p["fell"] is None and not p["down"], p["fell"] or 0)):
+            row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
+            left = BoxLayout(orientation="vertical")
+            left.add_widget(L(p["n"] + (" (you)" if p["id"] == self.me else ""), 16, bold=True, fill=True))
+            bits = [p["cls"]]
+            if p["downs"]:
+                bits.append("downed %dx" % p["downs"])
+            if p["saves"]:
+                bits.append("%d save%s" % (p["saves"], "" if p["saves"] == 1 else "s"))
+            if p["stuns"]:
+                bits.append("stunned the killer")
+            left.add_widget(L("  -  ".join(bits), 12, CLASS_COL.get(p["cls"], MUTED), fill=True))
+            row.add_widget(left)
+            if p["down"]:
+                res, col_ = ("Down at " + fmt_t(p["fell"])) if p["fell"] is not None else "Down", RED_T
+            else:
+                res, col_ = "Made it", GREEN
+            row.add_widget(L(res, 14, col_, bold=True, align="right", fill=True, size_hint_x=.5))
+            card.add_widget(row)
+        col.add_widget(card)
+
+        awards = []
+        firsts = [p for p in surv if p["first"] is not None]
+        if firsts:
+            f = min(firsts, key=lambda p: p["first"])
+            awards.append(("First to fall", f["n"], "at " + fmt_t(f["first"])))
+        meds = [p for p in surv if p["saves"]]
+        if meds:
+            m = max(meds, key=lambda p: p["saves"])
+            awards.append(("Best medic", m["n"], "%d save%s" % (m["saves"], "" if m["saves"] == 1 else "s")))
+        if st.get("lm"):
+            awards.append(("Last one standing", st["lm"], ""))
+        if awards:
+            col.add_widget(cap("Awards"))
+            ac = Card(padding=[dp(16), dp(10)], spacing=dp(6))
+            for title, name, extra in awards:
+                ac.add_widget(L("[color=98A1AD]%s[/color]   [b]%s[/b]%s" % (
+                    escape_markup(title), escape_markup(name),
+                    "  [color=98A1AD]%s[/color]" % escape_markup(extra) if extra else ""), 15, markup=True))
+            col.add_widget(ac)
+
+        if st["ev"]:
+            col.add_widget(cap("Timeline"))
+            tc = Card(padding=[dp(16), dp(10)], spacing=dp(4))
+            for sec, text in st["ev"]:
+                tc.add_widget(L("[color=98A1AD]%s[/color]   %s" % (fmt_t(sec), escape_markup(text)), 14, markup=True))
+            col.add_widget(tc)
+
     def lobby(self, S, me):
         r = self.body
         r.add_widget(self.topbar())
@@ -986,14 +1128,7 @@ class TagApp(App):
         r.add_widget(sv)
         last = S.get("last")
         if last:  # the round that just ended
-            killer = last == "killer"
-            res = Card(padding=[dp(16), dp(12)])
-            res.add_widget(cap("Last round"))
-            res.add_widget(L("Killer wins" if killer else "Survivors win", 26, RED_T if killer else GREEN,
-                             bold=True, align="center"))
-            res.add_widget(L("Every survivor was caught." if killer else "Time ran out, or the killer left.",
-                             14, MUTED, align="center"))
-            col.add_widget(res)
+            self.end_screen(col, S, last)
         col.add_widget(cap("Your class"))
         pick = SafeSpinner(text=me["cls"], values=CLASSES)
         pick.bind(text=lambda i, v: self.send(t="cls", cls=v))
