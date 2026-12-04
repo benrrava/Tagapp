@@ -56,6 +56,15 @@ def mix(a, b):
     return array("h", [max(-32768, min(32767, i + j)) for i, j in zip(x, y)]).tobytes()
 
 
+def amp(pcm, g):
+    """Make 16-bit PCM louder (g > 1) or quieter (g < 1), clipped so it can't wrap around."""
+    if abs(g - 1.0) < 0.01:
+        return pcm
+    a = array("h")
+    a.frombytes(pcm[: len(pcm) // 2 * 2])
+    return array("h", [max(-32768, min(32767, int(v * g))) for v in a]).tobytes()
+
+
 def ms():
     return time.time() * 1000
 
@@ -332,7 +341,7 @@ def on_message(c, u, msg):
 # 8 kHz 16-bit mono, sent as 100 ms packets compressed to 8-bit mu-law (~8 KB/s while talking).
 # Push-to-talk: packets are only sent while the Talk button is held. QoS 0 for low latency.
 RATE, CHUNK_BYTES = 8000, 1600
-ctl = {"mic": "off", "hear": True}
+ctl = {"mic": "off", "hear": True, "song": True, "song_vol": 1.0, "vgain": 2.5}  # vgain 2.5 = voices 2.5x louder
 vstat = {"sent": 0, "rx": 0, "played": 0, "peak": 0, "mic": "idle", "err": ""}  # shown in the app, to see where voice breaks
 VOICE_STATUS = os.path.join(os.path.dirname(CTL), "voicestat.json") if CTL else None
 
@@ -365,6 +374,9 @@ def read_ctl():
             with open(CTL) as f:
                 d = json.load(f)
             ctl["mic"], ctl["hear"] = d.get("mic", "off"), bool(d.get("hear", True))
+            ctl["song"] = bool(d.get("song", True))  # the player's own "song on/off" switch
+            ctl["song_vol"] = max(0.0, min(1.0, float(d.get("song_vol", 1.0))))  # song volume slider
+            ctl["vgain"] = max(0.0, min(5.0, float(d.get("vgain", 2.5))))  # voice volume slider (1.0 = original level)
     except Exception:
         pass
 
@@ -562,6 +574,7 @@ def playback_loop():
         mixed = chunks[0][:n]
         for c in chunks[1:]:
             mixed = mix(mixed, c[:n])  # several people talking at once: sum them
+        mixed = amp(mixed, ctl["vgain"])
         try:
             if track is None:
                 size = max(AudioTrack.getMinBufferSize(RATE, 4, 2), CHUNK_BYTES * 3)
@@ -688,8 +701,11 @@ def main():
                         preload(p)  # one after another: keeps the phone responsive during the countdown
                 threading.Thread(target=preload_all, args=(order,), daemon=True).start()
 
+            read_ctl()  # song on/off + volume sliders (also read by the mic thread, but never depend on it)
             key = "lastman" if (S.get("lm") and h >= S["lm_at"]) else ("killer" if killer and h >= S["rel"] else None)
-            vol = QUIET_VOL if S["end"] - h < QUIET_LAST else 1.0
+            if not ctl["song"]:
+                key = None  # this player switched the song off
+            vol = (QUIET_VOL if S["end"] - h < QUIET_LAST else 1.0) * ctl["song_vol"]
             if key != cur:
                 stop_audio()
                 if key:
