@@ -376,6 +376,7 @@ def read_ctl():
             ctl["mic"], ctl["hear"] = d.get("mic", "off"), bool(d.get("hear", True))
             ctl["song"] = bool(d.get("song", True))  # the player's own "song on/off" switch
             ctl["song_vol"] = max(0.0, min(1.0, float(d.get("song_vol", 1.0))))  # song volume slider
+            ctl["off"] = float(d.get("off", ctl.get("off", OFF)))  # the app keeps re-measuring the clock offset
             ctl["vgain"] = max(0.0, min(5.0, float(d.get("vgain", 2.5))))  # voice volume slider (1.0 = original level)
     except Exception:
         pass
@@ -682,13 +683,13 @@ def main():
             me = S["players"].get(ME)
             if S["phase"] != "play" or not me:
                 continue
-            h = ms() + OFF
+            h = ms() + ctl.get("off", OFF)
             killer = me["role"] == "killer"
             title = "TAG - " + ("you are the KILLER" if killer else "Survivor")
             text = status_of(S, me, h)
             if (title, text) != last:  # the countdown ticks by itself; only repost when the status changes
                 last = (title, text)
-                notify(title, text, S["end"] - OFF)
+                notify(title, text, S["end"] - ctl.get("off", OFF))
 
             # get the songs ready while the countdown runs: this round's songs first (killer theme only for the
             # killer), then the head of every other song in the tracks folder too

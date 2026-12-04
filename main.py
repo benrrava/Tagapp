@@ -56,7 +56,8 @@ BROKER, PFX = "broker.hivemq.com", "dbdtag/"
 CLASSES = ["survivor", "stunner", "healer"]
 QUIET_LAST, QUIET_VOL = 60000, 0.5  # final minute (ms): song volume drops to 50%
 RADAR_EVERY = 30000  # killer position ping interval (ms)
-RADAR_BANDS = [(50, "VERY CLOSE"), (150, "CLOSE"), (400, "NEAR"), (800, "FAR")]  # metres; beyond = VERY FAR
+RADAR_BANDS = [(15, "RIGHT HERE"), (40, "VERY CLOSE"), (80, "CLOSE"), (150, "NEAR"), (250, "MEDIUM"),
+               (400, "FAR"), (700, "VERY FAR")]  # metres; beyond = NOWHERE NEAR
 TRACKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tracks")  # put songs here; a file starting with "lastman" plays at last man standing
 AUDIO_EXTS = (".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".3gp", ".mid", ".midi")  # what Android can play
 SFX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sfx")  # short sound effects; radar_beep.<any audio ext> plays on every radar update
@@ -103,7 +104,8 @@ CLASS_INFO = {"survivor": "No special ability. Stay alive.",
 CLASS_COL = {"survivor": MUTED, "stunner": AMBER, "healer": GREEN}
 STATUS_COL = {"GET": AMBER, "RELEASE": AMBER, "STUNNED": AMBER, "RUN": AMBER,
               "HUNT": RED_T, "DOWN": RED_T, "SURVIVE": GREEN}
-BAND_COL = {"VERY CLOSE": "F06C70", "CLOSE": "E5A23A", "NEAR": "ECEEF1", "FAR": "4FB583", "VERY FAR": "4FB583"}
+BAND_COL = {"RIGHT HERE": "FF4D52", "VERY CLOSE": "F06C70", "CLOSE": "EE8A4A", "NEAR": "E5A23A", "MEDIUM": "D6C14A",
+            "FAR": "9CC96B", "VERY FAR": "4FB583", "NOWHERE NEAR": "3FA878"}
 
 
 class _Fill:
@@ -251,7 +253,17 @@ def band_name(d):
     for lim, name in RADAR_BANDS:
         if d < lim:
             return name
-    return "VERY FAR"
+    return "NOWHERE NEAR"
+
+
+def band_range(d):
+    """The distance range of a radar level, e.g. '40 - 80 m'."""
+    lo = 0
+    for lim, name in RADAR_BANDS:
+        if d < lim:
+            return ("under %d m" % lim) if not lo else "%d - %d m" % (lo, lim)
+        lo = lim
+    return "over %d m" % lo
 
 
 # ---------- QR scanner (Camera4Kivy + pyzbar; falls back to typing the code if missing) ----------
@@ -460,6 +472,7 @@ class TagApp(App):
         self.lock = threading.RLock()  # host state is touched by the MQTT thread and the UI thread
         self.S = self.me = self.code = self.tok = None
         self.host, self.off, self.best, self.cur = False, 0, 1e9, None
+        self.samples = []  # recent clock-sync samples (time, round trip, offset); the lowest round trip wins
         self.timer = self.status = None
         self.track = self.lm = None
         self._lm_sent = 0
@@ -502,6 +515,7 @@ class TagApp(App):
         self.connect()  # connect at launch so Host/Join don't wait for DNS + TCP + handshake
         self.home()
         Clock.schedule_interval(self.tick, 0.05)
+        Clock.schedule_interval(self.resync, 10)  # keep every phone's clock offset fresh for the whole game
         return self.outer
 
     # ---------- networking ----------
@@ -565,8 +579,19 @@ class TagApp(App):
 
     def joined(self, dt):
         self.send(t="join", n=self.pname)
-        for i in range(6):  # NTP-style clock sync, keep the lowest-RTT sample
-            Clock.schedule_once(lambda dt: self.send(t="ping", t0=ms()), i * 0.3)
+        self.sync_burst(10, 0.2)
+
+    def sync_burst(self, n, gap):
+        """NTP-style clock sync: n pings to the host. The host's clock IS the game clock, so it never syncs."""
+        if self.host:
+            self.off, self.best = 0, 0
+            return
+        for i in range(n):
+            Clock.schedule_once(lambda dt: self.send(t="ping", t0=ms()) if self.code else None, i * gap)
+
+    def resync(self, dt):
+        if self.code and not self.host:
+            self.sync_burst(4, 0.25)
 
     def on_msg(self, kind, m):
         if not self.code:  # we already left the room: ignore stragglers
@@ -591,10 +616,21 @@ class TagApp(App):
         if m.get("to") != self.me:
             return
         if m["t"] == "pong":
+            if self.host:
+                return
             t1 = ms()
             rtt = t1 - m["t0"]
-            if rtt < self.best:
-                self.best, self.off = rtt, m["th"] + rtt / 2 - t1
+            if not 0 <= rtt < 3000:
+                return
+            smp = [x for x in self.samples if t1 - x[0] < 120000]  # forget samples older than 2 minutes (clock drift)
+            smp.append((t1, rtt, m["th"] + rtt / 2 - t1))
+            self.samples = smp = smp[-24:]
+            fast = sorted(smp, key=lambda x: x[1])[:4]  # the fastest round trips have the least delay error
+            off = sum(x[2] for x in fast) / len(fast)  # averaging a few of them cancels out most of the rest
+            moved = abs(off - self.off)
+            self.best, self.off = fast[0][1], off
+            if moved > 2 and self.svc:  # the background service keeps its own copy of the offset
+                self.write_ctl()
         elif m["t"] == "tok":
             self.tok = m["tok"]
             self.render()
@@ -706,8 +742,8 @@ class TagApp(App):
         if k["d"] is None:
             return "No GPS signal\ncheck that location is switched on"
         age = int((ms() - k["at"]) / 1000)
-        return "KILLER: %s\nupdated %ds ago%s" % (
-            band_name(k["d"]), age, "\n(killer signal lost?)" if age > 75 else "")
+        return "KILLER: %s\n%s  -  updated %ds ago%s" % (
+            band_name(k["d"]), band_range(k["d"]), age, "\n(killer signal lost?)" if age > 75 else "")
 
     def radar_tick(self, h, me):
         S = self.S
@@ -1393,7 +1429,7 @@ class TagApp(App):
                 print(traceback.format_exc(), flush=True)
             self.host = False
             self.S = self.me = self.code = self.tok = self._last = self._ph = None
-            self.best, self.off, self._lm_sent = 1e9, 0, 0
+            self.best, self.off, self._lm_sent, self.samples = 1e9, 0, 0, []
             self.kpos, self._kp_t = None, 0
             self.toks = {}
             self.held = self._pending = False
@@ -1619,7 +1655,7 @@ class TagApp(App):
             if h < S["start"]:
                 self.timer.text = "%d" % ceil((S["start"] - h) / 1000)
             else:
-                self.timer.text = "%02d:%02d" % divmod(int(max(0, S["end"] - h) / 1000), 60)
+                self.timer.text = "%02d:%02d" % divmod(int(ceil(max(0, S["end"] - h) / 1000)), 60)
         if self.status and h < S["start"]:
             self.set_status("GET READY")
         elif self.status and me["role"] == "killer":
@@ -1766,7 +1802,7 @@ class TagApp(App):
             p = os.path.join(self.user_data_dir, "voice.json")
             with open(p + ".tmp", "w") as f:
                 json.dump({"mic": self.vmic, "hear": self.vhear, "song": self.song_on, "song_vol": self.song_vol,
-                           "vgain": self.voice_gain}, f)
+                           "vgain": self.voice_gain, "off": self.off}, f)
             os.replace(p + ".tmp", p)
         except Exception:
             print(traceback.format_exc(), flush=True)
