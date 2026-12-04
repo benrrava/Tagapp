@@ -59,6 +59,18 @@ RADAR_EVERY = 30000  # killer position ping interval (ms)
 RADAR_BANDS = [(50, "VERY CLOSE"), (150, "CLOSE"), (400, "NEAR"), (800, "FAR")]  # metres; beyond = VERY FAR
 TRACKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tracks")  # put songs here; a file starting with "lastman" plays at last man standing
 AUDIO_EXTS = (".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".3gp", ".mid", ".midi")  # what Android can play
+SFX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sfx")  # short sound effects; radar_beep.<any audio ext> plays on every radar update
+
+
+def sfx_path(name):
+    """Full path of sfx/<name>.<any audio extension>, or None if that file isn't there (the game then stays silent)."""
+    if not os.path.isdir(SFX):
+        return None
+    for f in sorted(os.listdir(SFX)):
+        base, ext = os.path.splitext(f)
+        if base.lower() == name and ext.lower() in AUDIO_EXTS:
+            return os.path.join(SFX, f)
+    return None
 
 
 def audio_files():
@@ -645,6 +657,37 @@ class TagApp(App):
             return
         f = self.fresh_fix()
         self.kpos = {"d": dist_m(f, (m["la"], m["lo"])) if f else None, "at": ms()}
+        me = self.S["players"].get(self.me)
+        if me and me["role"] != "killer" and not me["down"]:  # only survivors who can see the radar hear it
+            self.play_sfx("radar_beep")
+
+    def play_sfx(self, name):
+        """Play sfx/<name>.* once. The file is loaded in the background the first time, then reused;
+        a missing or unplayable file is ignored so it can never break the game."""
+        cache = self.__dict__.setdefault("_sfx", {})
+        s = cache.get(name)
+        if s:
+            try:
+                s.stop()  # restart if it is still sounding from the last update
+                s.play()
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+            return
+        if name in cache:  # already tried and failed (or loading right now)
+            return
+        path = sfx_path(name)
+        cache[name] = None
+        if not path:
+            return
+
+        def loaded(snd):
+            if snd:
+                cache[name] = snd
+                try:
+                    snd.play()
+                except Exception:
+                    print(traceback.format_exc(), flush=True)
+        self.bg_load(path, loaded)
 
     def radar_text(self, h):
         if not self.gps_ok:
