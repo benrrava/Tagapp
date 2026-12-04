@@ -34,7 +34,7 @@ def show_error(tb):
         lab = Label(text=tb, size_hint_y=None, font_size=12, halign="left", valign="top")
         lab.bind(width=lambda i, w: setattr(i, "text_size", (w, None)),
                  texture_size=lambda i, sz: setattr(i, "height", sz[1]))
-        sv = ScrollView()
+        sv = scroller()
         sv.add_widget(lab)
         Popup(title="Error - screenshot this", content=sv, size_hint=(.95, .9)).open()
     Clock.schedule_once(pop, 0)
@@ -173,6 +173,15 @@ class SafeSpinner(_Fill, Spinner):
                 self.is_open = False
             except Exception:
                 pass
+
+
+def scroller(**k):
+    """ScrollView with a visible scrollbar (drag the bar or the content). The bar only appears when the content
+    is taller than the space, so a short screen looks the same as before."""
+    o = dict(do_scroll_x=False, bar_width=dp(6), bar_color=(1, 1, 1, .65), bar_inactive_color=(1, 1, 1, .4),
+             scroll_type=["bars", "content"], scroll_distance=dp(25))
+    o.update(k)
+    return ScrollView(**o)
 
 
 def L(t, size=16, color=None, bold=False, align="left", fill=False, **k):
@@ -420,7 +429,17 @@ class TagApp(App):
             awake()
         except Exception:
             pass
-        self.root = BoxLayout(orientation="vertical", padding=[dp(20), dp(24), dp(20), dp(20)], spacing=dp(12))
+        # Every screen is built into self.body, which sits in a scroll view: a screen taller than the phone gets a
+        # scrollbar instead of running off the bottom. (Kivy overwrites self.root with build()'s result, so the screens don't use it.)
+        self.outer = scroller()
+        self.body = BoxLayout(orientation="vertical", padding=[dp(20), dp(24), dp(20), dp(20)], spacing=dp(12),
+                              size_hint_y=None)
+
+        def fit(*a):  # as tall as the screen, or taller if the content needs it
+            self.body.height = max(self.body.minimum_height, self.outer.height)
+        self.body.bind(minimum_height=fit)
+        self.outer.bind(height=fit)
+        self.outer.add_widget(self.body)
         self.lock = threading.RLock()  # host state is touched by the MQTT thread and the UI thread
         self.S = self.me = self.code = self.tok = None
         self.host, self.off, self.best, self.cur = False, 0, 1e9, None
@@ -465,7 +484,7 @@ class TagApp(App):
         self.connect()  # connect at launch so Host/Join don't wait for DNS + TCP + handshake
         self.home()
         Clock.schedule_interval(self.tick, 0.05)
-        return self.root
+        return self.outer
 
     # ---------- networking ----------
     def hnow(self):
@@ -782,12 +801,14 @@ class TagApp(App):
 
     # ---------- screens ----------
     def msg(self, text):
-        self.root.clear_widgets()
-        self.root.add_widget(L(text, 20, MUTED, align="center", fill=True))
-        self.root.add_widget(B("Back", self.leave_room, kind="secondary"))
+        self.outer.scroll_y = 1
+        self.body.clear_widgets()
+        self.body.add_widget(L(text, 20, MUTED, align="center", fill=True))
+        self.body.add_widget(B("Back", self.leave_room, kind="secondary"))
 
     def home(self):
-        r = self.root
+        self.outer.scroll_y = 1
+        r = self.body
         r.clear_widgets()
         nbox = field("Your name")
         cbox = field("Room code", input_filter=lambda t, u: "".join(c for c in t.upper() if c.isalpha()))
@@ -876,7 +897,7 @@ class TagApp(App):
             # a rebuilt screen has fresh, un-pressed buttons: never leave a held mic live (tap mode keeps its state)
             self.vmic, self.held, self._pending = "off", False, False
             self.write_ctl()
-        S, r = self.S, self.root
+        S, r = self.S, self.body
         r.clear_widgets()
         self.net = L("", 11, MUTED, align="center")  # live connection line (host: "nobody can join" if it drops)
         r.add_widget(self.net)
@@ -886,6 +907,8 @@ class TagApp(App):
             for w in Window.children[:]:
                 if isinstance(w, ModalView):
                     w.dismiss()
+        if self._ph != S["phase"]:
+            self.outer.scroll_y = 1  # new screen: start at the top
         self._ph = S["phase"]
         if S["phase"] != "lobby":
             self.stop_preview()
@@ -907,12 +930,13 @@ class TagApp(App):
         return bar
 
     def lobby(self, S, me):
-        r = self.root
+        r = self.body
         r.add_widget(self.topbar())
         for w in (L("ROOM CODE", 12, MUTED, bold=True, align="center"), L(self.code, 56, bold=True, align="center"),
                   L("Friends join with this code", 14, MUTED, align="center")):
             r.add_widget(w)
-        sv = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        sv = scroller()
+        sv.size_hint_min_y = dp(240)  # (Kivy 2.1+) keep the list usable even if the outer screen has to scroll
         col = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(10), padding=[0, dp(8), dp(10), dp(8)])
         col.bind(minimum_height=col.setter("height"))
         sv.add_widget(col)
@@ -975,7 +999,7 @@ class TagApp(App):
             r.add_widget(L("Waiting for the host to start...", 15, MUTED, align="center"))
 
     def play(self, S, me):
-        r = self.root
+        r = self.body
         killer = me["role"] == "killer"
         r.add_widget(self.topbar("YOU ARE THE KILLER" if killer else "SURVIVOR", RED_T if killer else GREEN))
         self.timer = L("", 72, bold=True, align="center")
@@ -1388,7 +1412,7 @@ class TagApp(App):
 
     # ---------- timers + audio ----------
     def tick(self, dt):
-        if self.net is not None and self.net.parent is self.root:
+        if self.net is not None and self.net.parent is self.body:
             try:
                 up = bool(self.c and self.c.is_connected())
             except Exception:
@@ -1693,8 +1717,14 @@ class TagApp(App):
                 + slider("Voice volume: %d%%", 0, 500, round(self.voice_gain * 100), set_voice) \
                 + (hear_b, mode_b):
             box.add_widget(w)
-        pop = popup("Sound", box, size_hint=(.94, .82))
-        box.add_widget(B("Done", lambda b: pop.dismiss(), kind="primary", height=dp(52)))
+        box.size_hint_y = None
+        box.bind(minimum_height=box.setter("height"))
+        sc = scroller()
+        sc.add_widget(box)
+        wrap = BoxLayout(orientation="vertical", spacing=dp(8))
+        wrap.add_widget(sc)
+        pop = popup("Sound", wrap, size_hint=(.94, .82))
+        wrap.add_widget(B("Done", lambda b: pop.dismiss(), kind="primary", height=dp(52)))
         pop.bind(on_dismiss=lambda *x: self.save_settings())
         paint()
         pop.open()
