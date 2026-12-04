@@ -15,6 +15,7 @@ from kivy.uix.spinner import Spinner, SpinnerOption
 from kivy.uix.dropdown import DropDownException
 from kivy.uix.textinput import TextInput
 from kivy.uix.scrollview import ScrollView
+from kivy.uix.slider import Slider
 from kivy.uix.anchorlayout import AnchorLayout
 from kivy.uix.widget import Widget
 from kivy.core.window import Window
@@ -435,6 +436,9 @@ class TagApp(App):
         self._kp_t = 0  # when the killer last sent a ping
         self.rad = self.kinfo = None
         self.vmic, self.vhear = "off", True  # voice chat: push-to-talk channel (off/team/all), hear others
+        self.song_on, self.song_vol, self.voice_gain, self.tap_mode = True, 1.0, 2.5, False  # sound settings (saved)
+        self._ptt_btns, self.ptt_hint = {}, None
+        self.load_settings()
         self.held = self._pending = False  # a Talk button is held down / a screen rebuild is waiting
         self.svc = None  # background service (music + notification timer) while a game is running
         self.music_err = ""  # why the song isn't playing (shown on the killer's screen)
@@ -868,7 +872,8 @@ class TagApp(App):
                 self._render()
 
     def _render(self):
-        if self.vmic != "off":  # a rebuilt screen has fresh, un-pressed buttons: never leave the mic live
+        if self.vmic != "off" and not (self.tap_mode and self.S and self.S["phase"] == "play"):
+            # a rebuilt screen has fresh, un-pressed buttons: never leave a held mic live (tap mode keeps its state)
             self.vmic, self.held, self._pending = "off", False, False
             self.write_ctl()
         S, r = self.S, self.root
@@ -983,8 +988,8 @@ class TagApp(App):
         r.add_widget(self.zone)
         self.vstat = None
         if self.svc:  # voice chat runs inside the background service
-            r.add_widget(self.voice_row(killer))
-            self.vstat = L("", 12, MUTED, align="center")  # live voice diagnostics from the service
+            r.add_widget(self.voice_panel(killer))
+            self.vstat = L("", 12, MUTED, align="center")  # voice problems from the service (empty while all is well)
             r.add_widget(self.vstat)
         if killer:
             self.kinfo = L("", 14, MUTED, align="center")
@@ -1431,16 +1436,17 @@ class TagApp(App):
             zt = "Outside the play area - head back!" if out else ""
             if self.zone.text != zt:
                 self.zone.text = zt
-        self.vol = QUIET_VOL if S["end"] - h < QUIET_LAST else 1.0  # song volume only, not the phone's
+        self.vol = (QUIET_VOL if S["end"] - h < QUIET_LAST else 1.0) * self.song_vol  # song volume only, not the phone's
         cs = self.snd.get(self.cur) if self.cur else None
         if cs and cs.volume != self.vol:
             cs.volume = self.vol
         if S["lm"] and h >= S["lm_at"]:
-            self.audio("lastman")
+            key = "lastman"
         elif me["role"] == "killer" and h >= S["rel"]:
-            self.audio("killer")
+            key = "killer"
         else:
-            self.audio(None)
+            key = None
+        self.audio(key if self.song_on else None)  # song_on: this player's own switch
 
     def sync_service(self):
         """Start the background service when a game begins and stop it when it ends."""
@@ -1521,6 +1527,9 @@ class TagApp(App):
             d.get("tgt", "?"), d.get("fgs", "?"))
         if d.get("err"):
             t += "\n" + d["err"]
+        healthy = d.get("mqtt") == "connected" and not d.get("err") and d.get("mic") in ("idle", "recording")
+        if healthy:
+            t = ""  # nothing to report: keep the screen clean
         if lb.text != t:
             lb.text = t
 
@@ -1550,38 +1559,154 @@ class TagApp(App):
             self.cur = None  # let audio() start the song in the app on the next tick
 
     def write_ctl(self):
-        """Tell the background service the voice settings (it reads this small file)."""
+        """Tell the background service the voice + song settings (it reads this small file)."""
         try:
             p = os.path.join(self.user_data_dir, "voice.json")
             with open(p + ".tmp", "w") as f:
-                json.dump({"mic": self.vmic, "hear": self.vhear}, f)
+                json.dump({"mic": self.vmic, "hear": self.vhear, "song": self.song_on, "song_vol": self.song_vol,
+                           "vgain": self.voice_gain}, f)
             os.replace(p + ".tmp", p)
         except Exception:
             print(traceback.format_exc(), flush=True)
 
-    def voice_row(self, killer):
-        """Hold-to-talk buttons (TEAM = survivors only, ALL = everyone) and a Hear on/off toggle."""
-        def hear(b):
-            self.vhear = not self.vhear
-            self.write_ctl()
-            self.render()
-        row = BoxLayout(size_hint_y=None, height=dp(64), spacing=dp(8))
-        for mode, text in ([("all", "Talk: ALL")] if killer else [("team", "Talk: TEAM"), ("all", "Talk: ALL")]):
-            b = Btn(text, "primary", height=dp(64))
-            # the mic is live only while the button is physically held down
-            b.bind(state=lambda i, st, m=mode: self.ptt(m if st == "down" else "off"))
+    def load_settings(self):
+        try:
+            with open(os.path.join(self.user_data_dir, "settings.json")) as f:
+                d = json.load(f)
+            self.song_on = bool(d.get("song_on", True))
+            self.song_vol = max(0.0, min(1.0, float(d.get("song_vol", 1.0))))
+            self.voice_gain = max(0.0, min(5.0, float(d.get("voice_gain", 2.5))))
+            self.vhear = bool(d.get("hear", True))
+            self.tap_mode = bool(d.get("tap_mode", False))
+        except Exception:
+            pass  # first run, or an unreadable file: keep the defaults
+
+    def save_settings(self):
+        try:
+            p = os.path.join(self.user_data_dir, "settings.json")
+            with open(p + ".tmp", "w") as f:
+                json.dump({"song_on": self.song_on, "song_vol": self.song_vol, "voice_gain": self.voice_gain,
+                           "hear": self.vhear, "tap_mode": self.tap_mode}, f)
+            os.replace(p + ".tmp", p)
+        except Exception:
+            print(traceback.format_exc(), flush=True)
+
+    # ---------- voice chat controls ----------
+    def voice_panel(self, killer):
+        """Big, labelled talk buttons. They change colour and text while the mic is live, so it is obvious what
+        is happening. (Hold mode: hold while speaking. Tap mode: tap to start, tap again to stop.)"""
+        card = Card(padding=[dp(12), dp(10)], spacing=dp(6))
+        self._ptt_btns = {}
+        row = BoxLayout(size_hint_y=None, height=dp(72), spacing=dp(8))
+        modes = [("all", "TALK TO\nEVERYONE")] if killer else [("team", "TALK TO\nSURVIVORS"), ("all", "TALK TO\nEVERYONE")]
+        for mode, text in modes:
+            b = Btn(text, "primary", height=dp(72))
+            b.font_size = sp(14)
+            b.idle_text = text
+            b.bind(state=lambda i, st, m=mode: self.on_talk_btn(m, st))
+            self._ptt_btns[mode] = b
             row.add_widget(b)
-        row.add_widget(B("Hear: ON" if self.vhear else "Hear: OFF", hear,
-                         kind="good" if self.vhear else "secondary", height=dp(64)))
-        return row
+        sb = Btn("SOUND\nsettings", "secondary", height=dp(72))  # song on/off, song + voice volume
+        sb.font_size, sb.size_hint_x = sp(13), .6
+        sb.bind(on_release=self.open_sound)
+        row.add_widget(sb)
+        card.add_widget(row)
+        self.ptt_hint = L("", 13, MUTED, align="center")
+        card.add_widget(self.ptt_hint)
+        self.paint_ptt()
+        return card
+
+    def on_talk_btn(self, mode, st):
+        if self.tap_mode:
+            if st == "down":  # tap once to start, tap again to stop
+                self.ptt("off" if self.vmic == mode else mode)
+        else:
+            self.ptt(mode if st == "down" else "off")  # the mic is live only while the button is held
+
+    def paint_ptt(self):
+        """Show on the buttons whether the mic is live."""
+        try:
+            for mode, b in self._ptt_btns.items():
+                live = self.vmic == mode
+                b.text = ("TALKING...\n(tap to stop)" if self.tap_mode else "TALKING...\n(let go to stop)") if live \
+                    else b.idle_text
+                b.bg = hx("#2E8F63") if live else RED
+                b._fc.rgb = list(b.bg[:3])
+            if self.ptt_hint is not None:
+                if self.vmic != "off":
+                    self.ptt_hint.text, self.ptt_hint.color = "Your microphone is ON - others can hear you", GREEN
+                elif self.tap_mode:
+                    self.ptt_hint.text, self.ptt_hint.color = "Tap a button to start talking, tap again to stop", MUTED
+                else:
+                    self.ptt_hint.text, self.ptt_hint.color = "Press and HOLD a button while you speak, let go to stop", MUTED
+        except Exception:
+            print(traceback.format_exc(), flush=True)
+
+    def open_sound(self, *a):
+        """Song on/off, song volume, voice volume, hear others, hold/tap talk mode."""
+        box = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(4))
+
+        def tint(btn, on):
+            btn.bg = hx("#2E8F63") if on else SURF2
+            btn._fc.rgb = list(btn.bg[:3])
+
+        def paint():
+            song_b.text = "Song: ON" if self.song_on else "Song: OFF (muted)"
+            hear_b.text = "Hear other players: ON" if self.vhear else "Hear other players: OFF"
+            mode_b.text = "Talk buttons: TAP (tap to start / stop)" if self.tap_mode else "Talk buttons: HOLD (hold while speaking)"
+            tint(song_b, self.song_on)
+            tint(hear_b, self.vhear)
+            tint(mode_b, False)
+
+        def flip(attr):
+            def cb(b):
+                setattr(self, attr, not getattr(self, attr))
+                if attr == "tap_mode" and self.vmic != "off":  # switching style: stop a live mic
+                    self.ptt("off")
+                self.write_ctl()
+                paint()
+                self.paint_ptt()
+            return cb
+
+        song_b = B("", flip("song_on"), kind="secondary", height=dp(48))
+        hear_b = B("", flip("vhear"), kind="secondary", height=dp(48))
+        mode_b = B("", flip("tap_mode"), kind="secondary", height=dp(48))
+
+        def slider(fmt, lo, hi, val, on_change):
+            lab = L(fmt % val, 15)
+            sl = Slider(min=lo, max=hi, value=val, step=1, size_hint_y=None, height=dp(44),
+                        cursor_size=(dp(30), dp(30)), value_track=True, value_track_color=RED)
+
+            def ch(i, v):
+                lab.text = fmt % v
+                on_change(v)
+                self.write_ctl()
+            sl.bind(value=ch)
+            return lab, sl
+
+        def set_song(v):
+            self.song_vol = v / 100.0
+
+        def set_voice(v):
+            self.voice_gain = v / 100.0
+        for w in (song_b,) + slider("Song volume: %d%%", 0, 100, round(self.song_vol * 100), set_song) \
+                + slider("Voice volume: %d%%", 0, 500, round(self.voice_gain * 100), set_voice) \
+                + (hear_b, mode_b):
+            box.add_widget(w)
+        pop = popup("Sound", box, size_hint=(.94, .82))
+        box.add_widget(B("Done", lambda b: pop.dismiss(), kind="primary", height=dp(52)))
+        pop.bind(on_dismiss=lambda *x: self.save_settings())
+        paint()
+        pop.open()
 
     def ptt(self, mode):
-        """Push-to-talk: 'off' / 'team' / 'all'. While held, screen rebuilds are postponed so the button survives."""
+        """Push-to-talk: 'off' / 'team' / 'all'. While held (hold mode), screen rebuilds are postponed so the button survives."""
         if mode == self.vmic:
             return
         self.vmic = mode
-        self.held = mode != "off"
+        self.held = mode != "off" and not self.tap_mode
         self.write_ctl()
+        self.paint_ptt()
         if not self.held and self._pending:
             self._pending = False
             Clock.schedule_once(lambda dt: self.render())
