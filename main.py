@@ -708,8 +708,62 @@ class TagApp(App):
             print(traceback.format_exc(), flush=True)
 
     def play_sfx(self, name):
-        """Play sfx/<name>.* once. The file is loaded in the background the first time, then reused;
-        a missing or unplayable file is ignored so it can never break the game."""
+        """Play sfx/<name>.* once. On Android it goes through MediaCodec + AudioTrack (the same proven path as the
+        songs) on its own thread; elsewhere through Kivy's SoundLoader. A missing or unplayable file is ignored,
+        so a sound problem can never break the game."""
+        path = sfx_path(name)
+        if not path:
+            return
+        try:
+            import streamplayer
+            import jnius  # noqa: F401  (Android only)
+        except ImportError:
+            return self._play_sfx_kivy(name, path)
+        threading.Thread(target=self._play_sfx_android, args=(name, path, streamplayer), daemon=True).start()
+
+    def _play_sfx_android(self, name, path, streamplayer):
+        lock = self.__dict__.setdefault("_sfx_lock", threading.Lock())
+        if not lock.acquire(False):  # the last beep is still sounding: skip this one
+            return
+        track = None
+        try:
+            cache = self.__dict__.setdefault("_sfx_pcm", {})
+            if name not in cache:  # decode the whole (short) file once, then keep the raw audio
+                src = streamplayer.MediaCodecSource(path, loop=False)
+                src.open()
+                parts = []
+                try:
+                    while True:
+                        blk = src.read()
+                        if blk is None:
+                            break
+                        parts.append(blk)
+                    cache[name] = (src.rate, src.ch, b"".join(parts))
+                finally:
+                    src.close()
+            rate, ch, pcm = cache[name]
+            if not pcm:
+                return
+            from jnius import autoclass
+            AudioTrack = autoclass("android.media.AudioTrack")
+            cfg = 4 if ch == 1 else 12  # CHANNEL_OUT_MONO / CHANNEL_OUT_STEREO
+            size = max(AudioTrack.getMinBufferSize(rate, cfg, 2), len(pcm))  # big enough to hold the whole beep
+            track = AudioTrack(3, rate, cfg, 2, size, 1)  # STREAM_MUSIC, 16-bit PCM, MODE_STREAM
+            track.write(bytearray(pcm), 0, len(pcm))
+            track.play()
+            time.sleep(len(pcm) / float(rate * ch * 2) + 0.3)
+        except Exception:
+            print(traceback.format_exc(), flush=True)
+        finally:
+            if track is not None:
+                for fn in ("stop", "release"):
+                    try:
+                        getattr(track, fn)()
+                    except Exception:
+                        pass
+            lock.release()
+
+    def _play_sfx_kivy(self, name, path):  # desktop
         cache = self.__dict__.setdefault("_sfx", {})
         s = cache.get(name)
         if s:
@@ -721,10 +775,7 @@ class TagApp(App):
             return
         if name in cache:  # already tried and failed (or loading right now)
             return
-        path = sfx_path(name)
         cache[name] = None
-        if not path:
-            return
 
         def loaded(snd):
             if snd:
