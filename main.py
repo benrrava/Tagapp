@@ -71,6 +71,11 @@ REL_PRESETS = [10, 20, 30, 60, 120, 180, 300]  # seconds until the killer is rel
 RADAR_EVERY = 30000  # killer position ping interval (ms)
 RADAR_BANDS = [(15, "RIGHT HERE"), (40, "VERY CLOSE"), (80, "CLOSE"), (150, "NEAR"), (250, "MEDIUM"),
                (400, "FAR"), (700, "VERY FAR")]  # metres; beyond = NOWHERE NEAR
+LMS_SEC = 120  # last man standing: the match timer is cut to this many seconds (only if more time was left); host can change it
+LMS_REV = 60  # last man standing: the last survivor and the killer see each other's live location for this many seconds
+LMS_PRESETS = [60, 90, 120, 180, 300]  # seconds
+LMS_REV_PRESETS = [20, 30, 45, 60, 90, 120]  # seconds
+LMS_SHARE_EVERY = 2000  # while the live location is shared, each side sends its position this often (ms)
 TRACKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tracks")  # put songs here; a file starting with "lastman" plays at last man standing
 AUDIO_EXTS = (".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".3gp", ".mid", ".midi")  # what Android can play
 SFX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sfx")  # short sound effects; radar_beep.<any audio ext> plays on every radar update
@@ -262,6 +267,19 @@ def endless(S):
     return S.get("len", 15) == 0
 
 
+def counts_down(S):
+    """The match timer counts down, unless the match is infinite and the last-survivor timer hasn't cut it short."""
+    return not endless(S) or bool(S.get("lm_cut"))
+
+
+def time_table(kind):
+    """Spinner label -> value for the host's time settings."""
+    if kind == "len":
+        return {len_label(m): m for m in LEN_PRESETS}
+    presets = {"relsec": REL_PRESETS, "lmsec": LMS_PRESETS, "lmrev": LMS_REV_PRESETS}[kind]
+    return {rel_label(x): x for x in presets}
+
+
 def fmt_t(sec):
     """Seconds -> mm:ss."""
     return "%02d:%02d" % divmod(int(max(0, sec or 0)), 60)
@@ -387,6 +405,30 @@ if HAVE_MAP:
                         Rectangle(pos=(x + dp(10), y - tex.height / 2 - dp(2)), size=(tex.width + dp(8), tex.height + dp(4)))
                         Color(1, 1, 1, 1)
                         Rectangle(texture=tex, pos=(x + dp(14), y - tex.height / 2), size=tex.size)
+
+    class LiveLayer(MapLayer):
+        """The other side's live position during the last-survivor reveal: one red dot with a name label."""
+        pt = None  # (lat, lon, label) or None
+
+        def reposition(self):
+            mv = self.parent
+            self.canvas.clear()
+            if not (mv and self.pt):
+                return
+            la, lo, label = self.pt
+            x, y = mv.get_window_xy_from(la, lo, mv.zoom)
+            with self.canvas:
+                Color(*RED_T)
+                Ellipse(pos=(x - dp(10), y - dp(10)), size=(dp(20), dp(20)))
+                Color(1, 1, 1, 1)
+                Line(circle=(x, y, dp(10)), width=dp(1.6))
+                lab = CoreLabel(text=label, font_size=sp(14), bold=True)
+                lab.refresh()
+                tex = lab.texture
+                Color(0, 0, 0, .75)
+                Rectangle(pos=(x + dp(14), y - tex.height / 2 - dp(2)), size=(tex.width + dp(8), tex.height + dp(4)))
+                Color(1, 1, 1, 1)
+                Rectangle(texture=tex, pos=(x + dp(18), y - tex.height / 2), size=tex.size)
 
     class PickMap(MapView):
         """Map where a tap (not a drag) calls on_pick(lat, lon)."""
@@ -620,6 +662,8 @@ class TagApp(App):
         self._ping_arm = self._ping_flash = 0
         self._ping_refresh = self.pingbtn = None
         self._kp_t = 0  # when the killer last sent a ping
+        self.lpos = None  # last-survivor reveal: the other side's live position {id, la, lo, at}
+        self._lp_t = 0  # when we last sent our own live position
         self.rad = self.kinfo = None
         self.vmic, self.vhear = "off", True  # voice chat: push-to-talk channel (off/team/all), hear others
         self.song_on, self.song_vol, self.voice_gain, self.tap_mode = True, 1.0, 2.5, False  # sound settings (saved)
@@ -751,6 +795,8 @@ class TagApp(App):
             return self.render()
         if m.get("t") == "kpos":
             return self.on_kpos(m)
+        if m.get("t") == "lpos":
+            return self.on_lpos(m)
         if m.get("t") == "sping":
             return self.on_sping(m)
         if m.get("t") == "spos":
@@ -984,6 +1030,42 @@ class TagApp(App):
         except Exception:  # a sound problem must never take the game down
             print(traceback.format_exc(), flush=True)
 
+    # ---------- last survivor: live locations ----------
+    def lms_left(self, h):
+        """Seconds of the live-location reveal still to run (0 = not active). It starts when the last-survivor
+        music does and lasts S['lmrev'] seconds."""
+        S = self.S
+        if not S or S["phase"] != "play" or not S.get("lm"):
+            return 0
+        return max(0, int(ceil((S["lm_at"] + S.get("lmrev", LMS_REV) * 1000 - h) / 1000))) if h >= S["lm_at"] else 0
+
+    def lms_live(self, h, me):
+        """True while this player is one of the two who see each other live: the killer, or the one survivor still up."""
+        return bool(me) and self.lms_left(h) > 0 and (me["role"] == "killer" or not me["down"])
+
+    def on_lpos(self, m):
+        S = self.S
+        if not S or m.get("from") == self.me or m.get("la") is None or m.get("lo") is None:
+            return
+        if self.lms_live(self.hnow(), S["players"].get(self.me)):
+            self.lpos = {"id": m["from"], "la": m["la"], "lo": m["lo"], "at": ms()}
+
+    def lms_tick(self, h, me):
+        """Both sides send their own position every couple of seconds while the reveal runs, so each marker follows
+        the other player around. Outside the reveal nothing is sent and the old position is forgotten."""
+        if not self.lms_live(h, me):
+            self.lpos, self._lp_t = None, 0
+            return
+        f = self.fresh_fix()
+        if f and ms() - self._lp_t >= LMS_SHARE_EVERY:
+            self._lp_t = ms()
+            self.pub("/m", {"t": "lpos", "from": self.me, "la": round(f[0], 6), "lo": round(f[1], 6)})
+
+    def lms_dist(self):
+        """Metres to the other side's live position, or None if either position is unknown."""
+        f, lp = self.fresh_fix(), self.lpos
+        return dist_m(f, (lp["la"], lp["lo"])) if f and lp else None
+
     def play_sfx(self, name, semis=0):
         """Play sfx/<name>.* once, `semis` semitones lower (Android; on the PC it plays at the original pitch).
         On Android it goes through MediaCodec + AudioTrack (the same proven path as the songs) on its own thread;
@@ -1172,6 +1254,13 @@ class TagApp(App):
             return "Radar off\nlocation not allowed"
         if h < self.S["rel"]:
             return "Waiting\nstarts when the killer is released"
+        left = self.lms_left(h)
+        if left:  # last survivor: the killer's exact position, live
+            d = self.lms_dist()
+            if d is None:
+                return "KILLER: locating...\nlive location, %ds left" % left
+            return "KILLER: %s\n%d m away - LIVE, %ds left\nthe killer sees you too: keep moving!" % (
+                band_name(d), round(d), left)
         k = self.kpos
         if not k:
             return "Scanning..."
@@ -1183,6 +1272,7 @@ class TagApp(App):
 
     def radar_tick(self, h, me):
         S = self.S
+        self.lms_tick(h, me)
         if me["role"] == "killer":
             self.update_ping_btn(h)
             f = self.fresh_fix()
@@ -1199,6 +1289,11 @@ class TagApp(App):
                 if self.music_err and h >= S["rel"]:
                     txt += "\nMusic problem: " + self.music_err
                 txt += "\n" + self.ping_line(h)
+                left = self.lms_left(h)
+                if left:  # last survivor: their exact position, live
+                    d = self.lms_dist()
+                    txt = "LAST SURVIVOR LIVE: %s - %ds left\n" % (
+                        "locating..." if d is None else "%d m away" % round(d), left) + txt
                 if self.kinfo.text != txt:
                     self.kinfo.text = txt
         elif self.rad and not me["down"]:
@@ -1283,6 +1378,12 @@ class TagApp(App):
                 self.rs_x()["lm"] = alive[0]["n"]
             except Exception:
                 print(traceback.format_exc(), flush=True)
+            # the match timer is cut to the last-survivor time, but only if more than that was left
+            cut = ms() + S.get("lmsec", LMS_SEC) * 1000
+            if S["end"] > cut:
+                S["lm_cut"], S["end"] = S["end"], cut
+        elif S["lm"] and not lm and alive and S.get("lm_cut"):
+            S["end"], S["lm_cut"] = S["lm_cut"], 0  # a revive ended the last-survivor phase: the original end time is back
         S["lm"] = lm
         if not alive:
             self.end_round("killer")
@@ -1344,7 +1445,8 @@ class TagApp(App):
             print(traceback.format_exc(), flush=True)
             S["rstats"] = None
         self._rs = None
-        S.update(phase="lobby", last=win, lm=False, lm_at=0, sreq=None, stun={"until": 0}, start=0, rel=0, end=0)
+        S.update(phase="lobby", last=win, lm=False, lm_at=0, lm_cut=0, sreq=None, stun={"until": 0}, start=0, rel=0,
+                 end=0)
         self.toks.clear()
         for p in S["players"].values():
             p.update(role="surv", down=0, used=0)
@@ -1428,7 +1530,7 @@ class TagApp(App):
     def do_host(self, *a):
         self.S = {"phase": "lobby", "players": {}, "lm": False, "lm_at": 0,
                   "stun": {"until": 0}, "start": 0, "rel": 0, "end": 0, "area": None, "sreq": None,
-                  "len": 15, "relsec": 20}
+                  "len": 15, "relsec": 20, "lmsec": LMS_SEC, "lmrev": LMS_REV, "lm_cut": 0}
         self.go("".join(random.choices(string.ascii_uppercase, k=5)), True)
 
     def do_join(self, *a):
@@ -1674,6 +1776,7 @@ class TagApp(App):
             col.add_widget(B("Set play area on map", self.pick_area, kind="secondary"))
         col.add_widget(cap("Match times"))
         ln, rs = S.get("len", 15), S.get("relsec", 20)
+        ls, lr = S.get("lmsec", LMS_SEC), S.get("lmrev", LMS_REV)
         if self.host:
             col.add_widget(L("Match length", 14, MUTED))
             sp_len = SafeSpinner(text=len_label(ln), values=[len_label(m) for m in LEN_PRESETS] + ["Custom..."])
@@ -1683,8 +1786,18 @@ class TagApp(App):
             sp_rel = SafeSpinner(text=rel_label(rs), values=[rel_label(x) for x in REL_PRESETS] + ["Custom..."])
             sp_rel.bind(text=lambda i, v: self.pick_time("relsec", v))
             col.add_widget(sp_rel)
+            col.add_widget(L("Last survivor: match timer is cut to", 14, MUTED))
+            sp_ls = SafeSpinner(text=rel_label(ls), values=[rel_label(x) for x in LMS_PRESETS] + ["Custom..."])
+            sp_ls.bind(text=lambda i, v: self.pick_time("lmsec", v))
+            col.add_widget(sp_ls)
+            col.add_widget(L("Last survivor: live locations shown for", 14, MUTED))
+            sp_lr = SafeSpinner(text=rel_label(lr), values=[rel_label(x) for x in LMS_REV_PRESETS] + ["Custom..."])
+            sp_lr.bind(text=lambda i, v: self.pick_time("lmrev", v))
+            col.add_widget(sp_lr)
         else:
-            col.add_widget(L("Match length: %s\nKiller released after: %s" % (len_label(ln), rel_label(rs)), 14, MUTED))
+            col.add_widget(L("Match length: %s\nKiller released after: %s\nLast survivor: timer cut to %s, live "
+                             "locations for %s" % (len_label(ln), rel_label(rs), rel_label(ls), rel_label(lr)),
+                             14, MUTED))
         if self.host:
             n = len(S["players"])
             if n < 2:
@@ -1828,7 +1941,7 @@ class TagApp(App):
         """Host: a match time was chosen in a spinner ('Custom...' opens a number box)."""
         if label == "Custom...":
             return self.custom_time(kind)
-        table = {len_label(m): m for m in LEN_PRESETS} if kind == "len" else {rel_label(x): x for x in REL_PRESETS}
+        table = time_table(kind)
         if label in table:
             self.set_time(kind, table[label])
 
@@ -1840,17 +1953,20 @@ class TagApp(App):
 
     def custom_time(self, kind):
         mins = kind == "len"
-        tbox = field("Minutes (0 = infinite)" if mins else "Seconds (5 to 1800)", input_filter="int",
+        lo, hi, title = {"len": (0, 600, "Match length"), "relsec": (5, 1800, "Killer release delay"),
+                         "lmsec": (10, 1800, "Last survivor timer"),
+                         "lmrev": (5, 600, "Live location time")}[kind]
+        tbox = field("Minutes (0 = infinite)" if mins else "Seconds (%d to %d)" % (lo, hi), input_filter="int",
                      input_type="number", font_size=sp(30), height=dp(70))
         box = BoxLayout(orientation="vertical", spacing=dp(10), padding=[dp(6), dp(10), dp(6), dp(6)])
-        pop = popup("Match length" if mins else "Killer release delay", box, size_hint=(.9, None), height=dp(390))
+        pop = popup(title, box, size_hint=(.9, None), height=dp(390))
 
         def save(*a):
             try:
                 v = int(tbox.ti.text)
             except ValueError:
                 return
-            self.set_time(kind, max(0, min(v, 600)) if mins else max(5, min(v, 1800)))
+            self.set_time(kind, max(lo, min(v, hi)))
             pop.dismiss()
         tbox.ti.bind(on_text_validate=save)
         for w in (L("Type the %s." % ("number of minutes, or 0 for no time limit" if mins else "number of seconds"),
@@ -2176,7 +2292,10 @@ class TagApp(App):
             Clock.schedule_interval(lambda dt: refresh() if self._ping_refresh is refresh else False, 5)
             pop.bind(on_dismiss=lambda *x: setattr(self, "_ping_refresh", None))
 
-        def upd(dt):  # move the "you" marker when a new GPS fix arrives
+        live = LiveLayer()  # last-survivor reveal: the other side's live dot (empty the rest of the time)
+        mv.add_layer(live)
+
+        def upd(dt):  # move the "you" marker when a new GPS fix arrives, and the other side's live dot
             f = self.fresh_fix()
             if f and f[:2] != st["f"]:
                 st["f"] = f[:2]
@@ -2184,7 +2303,14 @@ class TagApp(App):
                     mv.remove_marker(st["m"])
                 st["m"] = MapMarker(lat=f[0], lon=f[1])
                 mv.add_marker(st["m"])
-        ev = Clock.schedule_interval(upd, 2)
+            lp, S = self.lpos, self.S
+            if lp and S and self.lms_left(self.hnow()):
+                other = (S["players"].get(lp["id"]) or {})
+                live.pt = (lp["la"], lp["lo"], "KILLER" if other.get("role") == "killer" else other.get("n", "Survivor"))
+            else:
+                live.pt = None
+            live.reposition()
+        ev = Clock.schedule_interval(upd, 1)
         pop.bind(on_dismiss=lambda *x: ev.cancel())
         upd(0)
         pop.open()
@@ -2251,6 +2377,7 @@ class TagApp(App):
             return
         if S["phase"] != "play" or self.me not in S["players"]:
             self.kpos, self._kp_t = None, 0
+            self.lpos, self._lp_t = None, 0
             self.pings, self._ping_arm = [], 0
             self._preloaded = False
             return self.audio(None)
@@ -2263,10 +2390,10 @@ class TagApp(App):
             if h < S["start"]:
                 self.timer.text = "%d" % ceil((S["start"] - h) / 1000)
             else:
-                if endless(S):  # no time limit: count up instead
-                    self.timer.text = "+" + fmt_t((h - S["start"]) / 1000)
-                else:
+                if counts_down(S):
                     self.timer.text = "%02d:%02d" % divmod(int(ceil(max(0, S["end"] - h) / 1000)), 60)
+                else:  # no time limit: count up instead
+                    self.timer.text = "+" + fmt_t((h - S["start"]) / 1000)
         if self.status and h < S["start"]:
             self.set_status("GET READY")
         elif self.status and me["role"] == "killer":
@@ -2282,8 +2409,12 @@ class TagApp(App):
         if self.zone:
             a, f = S.get("area"), self.fresh_fix()
             out = bool(a and f and dist_m(f, (a["la"], a["lo"])) > a["r"])
-            zt = "Outside the play area - head back!" if out else (
-                "The killer pinged your location!" if ms() < self._ping_flash else "")
+            if out:
+                zt = "Outside the play area - head back!"
+            elif self.lms_live(h, me):
+                zt = "The killer sees you live - keep moving!" if me["role"] != "killer" else "The last survivor is visible live!"
+            else:
+                zt = "The killer pinged your location!" if ms() < self._ping_flash else ""
             if self.zone.text != zt:
                 self.zone.text = zt
         self.vol = (QUIET_VOL if S["end"] - h < QUIET_LAST else 1.0) * self.song_vol  # song volume only, not the phone's

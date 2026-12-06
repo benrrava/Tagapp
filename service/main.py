@@ -706,9 +706,10 @@ def main():
             killer = me["role"] == "killer"
             title = "TAG - " + ("you are the KILLER" if killer else "Survivor")
             text = status_of(S, me, h)
-            if (title, text) != last:  # the countdown ticks by itself; only repost when the status changes
-                last = (title, text)
-                notify(title, text, None if S.get("len", 15) == 0 else S["end"] - ctl.get("off", OFF))  # no countdown in an infinite match
+            timed = S.get("len", 15) != 0 or bool(S.get("lm_cut"))  # an infinite match only gets a countdown once the last-survivor timer cuts it short
+            if (title, text, S["end"] if timed else 0) != last:  # the countdown ticks by itself; only repost when the status or the end time changes
+                last = (title, text, S["end"] if timed else 0)
+                notify(title, text, S["end"] - ctl.get("off", OFF) if timed else None)
 
             # get the songs ready while the countdown runs: this round's songs first (killer theme only for the
             # killer), then the head of every other song in the tracks folder too
