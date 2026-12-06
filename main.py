@@ -55,7 +55,12 @@ class _ShowErrors(ExceptionHandler):
 ExceptionManager.add_handler(_ShowErrors())
 
 BROKER, PFX = "broker.hivemq.com", "dbdtag/"
-CLASSES = ["survivor", "stunner", "healer", "tracker"]
+CLASSES = ["survivor", "stunner", "healer", "tracker", "decoy"]
+CLASS_LIMIT = {"stunner": 2, "healer": 2, "tracker": 1, "decoy": 1}  # most players who can pick a class ("survivor" has no limit)
+CLASS_BONUS = {"decoy": {"stunner": 1}}  # every player with this class raises another class's limit (decoy: +1 stunner)
+DECOY_COOLDOWN = 30000  # ms between two location signals from a decoy to the killer
+DECOY_VIEW_EVERY = 3000  # ms: while a decoy plays, every other survivor's phone sends it their position this often
+DECOY_VIEW_STALE = 20000  # ms: a survivor's dot leaves the decoy's map when their last position is this old
 QUIET_LAST, QUIET_VOL = 60000, 0.5  # final minute (ms): song volume drops to 50%
 try:  # build number: the GitHub workflow writes version.py (see UPDATER.md); 0 = a local build
     from version import BUILD
@@ -77,6 +82,7 @@ LMS_REV = 60  # last man standing: the last survivor and the killer see each oth
 LMS_PRESETS = [60, 90, 120, 180, 300]  # seconds
 LMS_REV_PRESETS = [20, 30, 45, 60, 90, 120]  # seconds
 LMS_SHARE_EVERY = 2000  # while the live location is shared, each side sends its position this often (ms)
+STUN_MS = 7000  # how long one stun lasts (ms); stuns stack: a stun landing while the killer is still stunned adds this on top
 STUN_RANGE = 30  # metres: a stun only lands if the killer is this close (the killer's phone measures it, nobody taps)
 STUN_VIBRATION = {"start": [0, 450, 120, 450, 120, 450], "end": [0, 120, 90, 120]}  # killer's stun cue, [wait, buzz, wait, buzz...] ms (keep in sync with service/main.py)
 GEN_RADIUS = 5  # metres: a generator spot is 10 m wide (a circle with a 5 m radius)
@@ -129,6 +135,7 @@ BG, SURF, SURF2 = hx("#0F1114"), hx("#181B20"), hx("#262B34")
 TEXT, MUTED = hx("#ECEEF1"), hx("#98A1AD")
 RED, RED_T, GREEN, AMBER = hx("#D23C41"), hx("#F06C70"), hx("#4FB583"), hx("#E5A23A")
 BLUE = hx("#5AA9E6")
+VIOLET = hx("#B58AE6")
 WHITE = (1, 1, 1, 1)
 Window.clearcolor = BG
 try:  # keep the focused text box visible above the on-screen keyboard
@@ -137,10 +144,13 @@ except Exception:
     pass
 
 CLASS_INFO = {"survivor": "No special ability. Stay alive.",
-              "stunner": "Once per game: stun the killer for 5 seconds.",
+              "stunner": "Once per game: stun the killer for %d seconds. Stuns stack: stun while the killer is "
+                         "already stunned and the time adds up." % (STUN_MS // 1000),
               "healer": "Once per game: revive a downed survivor.",
-              "tracker": "Once per game: see the killer live for 10 seconds. The dot fades out as time runs out."}
-CLASS_COL = {"survivor": MUTED, "stunner": AMBER, "healer": GREEN, "tracker": BLUE}
+              "tracker": "Once per game: see the killer live for 10 seconds. The dot fades out as time runs out.",
+              "decoy": "See the other survivors live on your map. Button (every %d s): send your location to the "
+                       "killer, to lure them away or pull your stunners together. Adds +1 stunner slot." % (DECOY_COOLDOWN // 1000)}
+CLASS_COL = {"survivor": MUTED, "stunner": AMBER, "healer": GREEN, "tracker": BLUE, "decoy": VIOLET}
 STATUS_COL = {"GET": AMBER, "RELEASE": AMBER, "STUNNED": AMBER, "RUN": AMBER,
               "HUNT": RED_T, "DOWN": RED_T, "SURVIVE": GREEN}
 BAND_COL = {"RIGHT HERE": "FF4D52", "VERY CLOSE": "F06C70", "CLOSE": "EE8A4A", "NEAR": "E5A23A", "MEDIUM": "D6C14A",
@@ -338,6 +348,29 @@ def gens_on(S):
     return (S.get("gens") or [])[: int(S.get("ngen") or 0)]
 
 
+def class_limit(cls, players):
+    """Most players who may hold this class right now: its base limit plus what the other players' classes add
+    (a decoy adds +1 stunner). None = no limit."""
+    base = CLASS_LIMIT.get(cls)
+    if base is None:
+        return None
+    return base + sum(CLASS_BONUS.get(p["cls"], {}).get(cls, 0) for p in players)
+
+
+def class_ok(S, i, cls):
+    """Lobby: can player i take this class? Only the other players' picks count, not i's own current one."""
+    others = [p for k, p in S["players"].items() if k != i]
+    lim = class_limit(cls, others)
+    return lim is None or sum(1 for p in others if p["cls"] == cls) < lim
+
+
+def class_slots(S):
+    """One line for the lobby: how many players hold each limited class, out of its limit right now."""
+    pl = list(S["players"].values())
+    return "Class slots:  " + "   ".join("%s %d/%d" % (c, sum(1 for p in pl if p["cls"] == c), class_limit(c, pl))
+                                        for c in CLASS_LIMIT)
+
+
 def gen_label(n):
     return "No generators" if n == 0 else ("1 generator" if n == 1 else "%d generators" % n)
 
@@ -500,6 +533,31 @@ if HAVE_MAP:
                 Rectangle(pos=(x + dp(14), y - tex.height / 2 - dp(2)), size=(tex.width + dp(8), tex.height + dp(4)))
                 Color(1, 1, 1, a)
                 Rectangle(texture=tex, pos=(x + dp(18), y - tex.height / 2), size=tex.size)
+
+    class DotsLayer(MapLayer):
+        """Plain labelled dots, [{"la", "lo", "label", "col"}]: the decoy's view of the other survivors, and the decoy
+        signals on the killer's map."""
+        pts = None
+
+        def reposition(self):
+            mv = self.parent
+            self.canvas.clear()
+            if not (mv and self.pts):
+                return
+            with self.canvas:
+                for q in self.pts:
+                    x, y = mv.get_window_xy_from(q["la"], q["lo"], mv.zoom)
+                    Color(*q["col"])
+                    Ellipse(pos=(x - dp(8), y - dp(8)), size=(dp(16), dp(16)))
+                    Color(0, 0, 0, 1)
+                    Line(circle=(x, y, dp(8)), width=dp(1.2))
+                    lab = CoreLabel(text=q["label"], font_size=sp(13), bold=True)
+                    lab.refresh()
+                    tex = lab.texture
+                    Color(0, 0, 0, .7)
+                    Rectangle(pos=(x + dp(10), y - tex.height / 2 - dp(2)), size=(tex.width + dp(8), tex.height + dp(4)))
+                    Color(1, 1, 1, 1)
+                    Rectangle(texture=tex, pos=(x + dp(14), y - tex.height / 2), size=tex.size)
 
     class GenLayer(MapLayer):
         """Generator spots: a 10 m wide ring and a label. Shown on everyone's map (the killer's too) and the host's picker."""
@@ -777,6 +835,10 @@ class TagApp(App):
         self.svc = None  # background service (music + notification timer) while a game is running
         self._stun_until, self._stunned = None, False  # killer's stun cue (only used when the service isn't running)
         self.genbtn = None  # the "Repair generator" button on a survivor's play screen
+        self.decoybtn = None  # the decoy's "send my location" button
+        self._decoy_t = 0  # decoy: when we last signalled the killer
+        self.dsigs = {}  # killer: the latest decoy signal of each decoy {id: {n, la, lo, at}}
+        self.fpos, self._fp_t = {}, 0  # decoy: the other survivors' latest positions {id: {la, lo, down, at}}; others: when we last sent ours
         self._gen_game = None  # the repair minigame that is open, if any
         self.music_err = ""  # why the song isn't playing (shown on the killer's screen)
         self.svc_music_failed = False  # the service reported it can't play the song: the app plays it itself
@@ -939,6 +1001,10 @@ class TagApp(App):
             self.on_chk(m)
         elif m["t"] == "sres":
             self.on_sres(m)
+        elif m["t"] == "dsig":
+            self.on_dsig(m)
+        elif m["t"] == "fpos":
+            self.on_fpos(m)
 
     # ---------- radar (GPS) ----------
     def start_gps(self):
@@ -1272,6 +1338,103 @@ class TagApp(App):
         self.arm_tap("track", btn, "TAP AGAIN to track the killer (%d s)" % (TRACK_MS // 1000),
                      lambda: self.send(t="trk_req"))
 
+    # ---------- decoy: sees the other survivors live, and can send its own location to the killer ----------
+    def fpos_tick(self, h, me):
+        """While a decoy is in the game, every other survivor's phone sends it their position every few seconds
+        (downed ones too, flagged). The killer's phone never sends it, and nobody but the decoy keeps these."""
+        S = self.S
+        if me["role"] == "killer" or me["cls"] == "decoy" or h < S["start"]:
+            return
+        decoys = [i for i, p in S["players"].items() if p["cls"] == "decoy" and p["role"] == "surv"]
+        f = self.fresh_fix()
+        if decoys and f and ms() - self._fp_t >= DECOY_VIEW_EVERY:
+            self._fp_t = ms()
+            for d in decoys:
+                self.pub("/m", {"t": "fpos", "to": d, "from": self.me, "down": 1 if me["down"] else 0,
+                                "la": round(f[0], 6), "lo": round(f[1], 6)})
+
+    def on_fpos(self, m):
+        S = self.S
+        me = S and S["players"].get(self.me)
+        if not me or me["cls"] != "decoy" or me["role"] != "surv" or S["phase"] != "play" \
+                or m.get("la") is None or m.get("lo") is None:
+            return
+        self.fpos[m["from"]] = {"la": m["la"], "lo": m["lo"], "down": m.get("down", 0), "at": ms()}
+
+    def use_decoy(self, btn):
+        S = self.S
+        me = S and S["players"].get(self.me)
+        if not me or me["cls"] != "decoy" or me["role"] != "surv" or me["down"] or S["phase"] != "play":
+            return
+        if self.hnow() < S["rel"]:
+            self._toast = ("Wait until the killer is released.", ms() + 4000, AMBER)
+            return
+        if self._decoy_t and ms() - self._decoy_t < DECOY_COOLDOWN:
+            return  # the button shows the countdown
+
+        def go():
+            f = self.fresh_fix()
+            kid = next((k for k, v in S["players"].items() if v["role"] == "killer"), None)
+            if not f or kid is None:
+                self._toast = ("No GPS fix yet: the killer can't be sent your location.", ms() + 4000, AMBER)
+                return
+            self._decoy_t = ms()
+            self.pub("/m", {"t": "dsig", "to": kid, "from": self.me, "la": round(f[0], 6), "lo": round(f[1], 6)})
+            self._toast = ("Signal sent: the killer sees where you are.", ms() + 4000, VIOLET)
+        self.arm_tap("decoy", btn, "TAP AGAIN: send your location to the killer", go)
+
+    def decoy_tick(self, S, me):
+        """The decoy button's text: not released yet, ready, or the seconds until the next signal."""
+        b = self.decoybtn
+        if b is None or b.parent is None:
+            return
+        a = self._arms.get("decoy")
+        if a and a[1] is b and ms() - a[0] < 3000:  # armed: keep the "TAP AGAIN" text
+            return
+        left = int(ceil((DECOY_COOLDOWN - (ms() - self._decoy_t)) / 1000.0)) if self._decoy_t else 0
+        if self.hnow() < S["rel"]:
+            txt = "Signal the killer - after release"
+        elif left > 0:
+            txt = "Signal ready in %d s" % left
+        else:
+            txt = "Send my location to the killer"
+        if b.text != txt:
+            b.text = txt
+
+    def on_dsig(self, m):
+        """Killer: a decoy sent its position. One dot per decoy on the map (the newest), a message and a beep."""
+        S = self.S
+        me = S and S["players"].get(self.me)
+        if not me or me["role"] != "killer" or S["phase"] != "play" or m.get("la") is None or m.get("lo") is None:
+            return
+        name = (S["players"].get(m["from"]) or {}).get("n", "A decoy")
+        self.dsigs[m["from"]] = {"n": name, "la": m["la"], "lo": m["lo"], "at": ms()}
+        self._toast = ("%s sent a signal! It is on your map." % name, ms() + 6000, VIOLET)
+        try:
+            self.play_sfx("radar_beep", 3)
+        except Exception:  # a sound problem must never take the game down
+            print(traceback.format_exc(), flush=True)
+
+    def map_dots(self):
+        """Extra dots for the map screen: the killer sees the decoys' signals, a decoy sees the other survivors."""
+        S = self.S
+        me = S and S["players"].get(self.me)
+        out = []
+        if not me or S["phase"] != "play":
+            return out
+        now = ms()
+        if me["role"] == "killer":
+            for d in self.dsigs.values():
+                out.append({"la": d["la"], "lo": d["lo"], "col": VIOLET,
+                            "label": "%s  signal  %s ago" % (d["n"], fmt_t((now - d["at"]) / 1000.0))})
+        elif me["cls"] == "decoy":
+            for i, d in self.fpos.items():
+                p = S["players"].get(i)
+                if p and now - d["at"] <= DECOY_VIEW_STALE:
+                    out.append({"la": d["la"], "lo": d["lo"], "col": RED_T if d.get("down") else GREEN,
+                                "label": p["n"] + ("  (down)" if d.get("down") else "")})
+        return out
+
     # ---------- stun and "I'm caught": the killer's phone checks the distance, nobody confirms anything ----------
     def arm_tap(self, key, btn, armed_text, action):
         """Two-tap guard (like the killer's ping button): the first tap only arms the button for 3 seconds."""
@@ -1602,6 +1765,7 @@ class TagApp(App):
         S = self.S
         self.lms_tick(h, me)
         self.trk_tick(h, me)
+        self.fpos_tick(h, me)
         if me["role"] == "killer":
             self.update_ping_btn(h)
             f = self.fresh_fix()
@@ -1649,7 +1813,9 @@ class TagApp(App):
         elif t == "leave":
             self.drop(i)
         elif t == "cls" and S["phase"] == "lobby":
-            p["cls"] = m["cls"]
+            if m.get("cls") in CLASSES and class_ok(S, i, m["cls"]):  # a full class is refused
+                p["cls"] = m["cls"]
+                self.enforce_limits()  # (a decoy switching away lowers the stunner limit)
         elif t == "nk" and S["phase"] == "lobby":  # "don't make me the killer" switch
             p["nk"] = 1 if m.get("v") else 0
         elif t == "trk" and S["phase"] == "lobby":
@@ -1754,7 +1920,7 @@ class TagApp(App):
             return self.do_down(i)
         if p["cls"] == "stunner" and not p["used"] and not p["down"]:
             p["used"] = 1
-            S["stun"] = {"until": ms() + 5000, "by": p["n"]}
+            S["stun"] = {"until": max(ms(), (S.get("stun") or {}).get("until", 0)) + STUN_MS, "by": p["n"]}  # stacks
             self.rs_add(i, "stuns")
             self.rs_event("%s stunned the killer" % p["n"])
             self.pub("/m", {"t": "sres", "to": i, "k": "stun", "ok": 1, "d": d})
@@ -1863,11 +2029,29 @@ class TagApp(App):
         for p in S["players"].values():
             p.update(role="surv", down=0, used=0)
 
+    def enforce_limits(self):
+        """Host: if a class has more survivors than its limit allows (a decoy left or was picked as the killer, so the
+        stunner limit dropped), the ones who joined last become plain survivors. The killer's class doesn't count."""
+        S = self.S
+        pl = [p for p in S["players"].values() if p["role"] == "surv"]
+        again = True
+        while again:
+            again = False
+            for cls in CLASS_LIMIT:
+                holders = [p for p in pl if p["cls"] == cls]
+                lim = class_limit(cls, pl)
+                if len(holders) > lim:
+                    for p in holders[lim:]:
+                        p["cls"] = "survivor"
+                    again = True
+
     def drop(self, i):
         """A player left the room."""
         S = self.S
         p = S["players"].pop(i, None)
         self.toks.pop(i, None)
+        if S["phase"] == "lobby":
+            self.enforce_limits()
         if (S.get("sreq") or {}).get("by") == i:
             S["sreq"] = None
         for q in [q for q, c in self._chk.items() if c["id"] == i]:
@@ -1908,6 +2092,7 @@ class TagApp(App):
         S["lm_track"] = S["players"][k].get("lm") or default_lastman()
         for i, p in S["players"].items():
             p["role"] = "killer" if i == k else "surv"
+        self.enforce_limits()  # a decoy who became the killer no longer adds a stunner slot
         t = ms() + 4000
         self._rs = None
         ln, rs = S.get("len", 15), S.get("relsec", 20)
@@ -2159,10 +2344,12 @@ class TagApp(App):
         if last:  # the round that just ended
             self.end_screen(col, S, last)
         col.add_widget(cap("Your class"))
-        pick = SafeSpinner(text=me["cls"], values=CLASSES)
-        pick.bind(text=lambda i, v: self.send(t="cls", cls=v))
+        # only classes that still have a free slot are offered (your own current class always is)
+        pick = SafeSpinner(text=me["cls"], values=[c for c in CLASSES if c == me["cls"] or class_ok(S, self.me, c)])
+        pick.bind(text=lambda i, v: self.pick_class(v))
         col.add_widget(pick)
         col.add_widget(L(CLASS_INFO.get(me["cls"], ""), 14, MUTED))
+        col.add_widget(L(class_slots(S), 13, MUTED))
         nk = bool(me.get("nk"))
         col.add_widget(B("Not the killer: ON" if nk else "Not the killer: OFF", lambda b: self.send(t="nk", v=0 if nk else 1),
                          kind="good" if nk else "secondary", height=dp(48)))
@@ -2254,7 +2441,7 @@ class TagApp(App):
     def play(self, S, me):
         r = self.body
         killer = me["role"] == "killer"
-        self.genbtn = None
+        self.genbtn = self.decoybtn = None
         r.add_widget(self.topbar("YOU ARE THE KILLER" if killer else "SURVIVOR", RED_T if killer else GREEN))
         self.timer = L("", 72, bold=True, align="center")
         r.add_widget(self.timer)
@@ -2325,6 +2512,10 @@ class TagApp(App):
             if me["cls"] == "tracker" and not used and not me["down"]:
                 r.add_widget(B("Track the killer (%d s)" % (TRACK_MS // 1000), self.use_track, kind="good",
                                height=dp(64)))
+            if me["cls"] == "decoy" and not me["down"]:  # can be used again and again, with a cooldown
+                self.decoybtn = B("", self.use_decoy, kind="good", height=dp(64))
+                r.add_widget(self.decoybtn)
+                self.decoy_tick(S, me)
             r.add_widget(B("Map", self.open_map, kind="secondary"))
             if self.host and endless(S):
                 r.add_widget(B("End round", self.host_end, kind="secondary"))
@@ -2873,10 +3064,14 @@ class TagApp(App):
         mv.add_layer(live)
         genl = GenLayer()  # generators are drawn for everyone, the killer included
         mv.add_layer(genl)
+        dots = DotsLayer()  # the killer: the decoys' signals; a decoy: the other survivors, live
+        mv.add_layer(dots)
 
         def upd(dt):  # move the "you" marker when a new GPS fix arrives, and the other side's live dot
             genl.gens = gens_on(self.S) if self.S else []
             genl.reposition()
+            dots.pts = self.map_dots()
+            dots.reposition()
             f = self.fresh_fix()
             if f and f[:2] != st["f"]:
                 st["f"] = f[:2]
@@ -2908,6 +3103,17 @@ class TagApp(App):
             if self.S and self.S["phase"] == "lobby" and self.S.get("ngen") != n:
                 self.S["ngen"] = n
                 self.pub_state()
+
+    def pick_class(self, v):
+        """A class was picked in the lobby. If somebody took the last slot first the host refuses it, and then the
+        screen is redrawn so the picker shows the class you really have."""
+        self.send(t="cls", cls=v)
+
+        def recheck(dt):
+            me = ((self.S or {}).get("players") or {}).get(self.me)
+            if me and self.S["phase"] == "lobby" and me["cls"] != v:
+                self.render()
+        Clock.schedule_once(recheck, 2)
 
     def pick_gens(self, *a):
         """Host: tap the map to place the generators, one 10 m wide spot per tap, up to the amount chosen."""
@@ -3033,6 +3239,8 @@ class TagApp(App):
             self.lpos, self._lp_t = None, 0
             self.tpos, self._tp_t = None, 0
             self.pings, self._ping_arm = [], 0
+            self.fpos, self._fp_t = {}, 0
+            self.dsigs, self._decoy_t = {}, 0
             self._preloaded = False
             self._stun_until, self._stunned = None, False
             return self.audio(None)
@@ -3040,6 +3248,8 @@ class TagApp(App):
         self.stun_cue_tick(h, me)
         if self.genbtn is not None:
             self.gen_tick(S, me)
+        if self.decoybtn is not None:
+            self.decoy_tick(S, me)
         self.check_svc_music()
         self.check_svc_voice()
         if not self._preloaded and (not self.svc or self.svc_music_failed):
