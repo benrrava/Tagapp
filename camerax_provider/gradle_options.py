@@ -7,6 +7,7 @@ from os.path import dirname, join, exists
 def before_apk_build(toolchain):
     unprocessed_args = toolchain.args.unknown_args
     _add_tag_file_provider(unprocessed_args)
+    _use_shared_debug_key()
 
     if '--enable-androidx' not in unprocessed_args:
         unprocessed_args.append('--enable-androidx')
@@ -136,3 +137,37 @@ def _add_tag_file_provider(unknown_args):
         unknown_args.append("--resource")
         unknown_args.append(arg)
         info("Tag: --resource " + arg)
+
+
+def _use_shared_debug_key():
+    """Make the debug build sign with ~/.android/debug.keystore (the DEBUG_KEYSTORE_B64 secret) explicitly. Without this
+    gradle made a new random key for every build, so no update could install over the previous one."""
+    import re
+    from os.path import exists, join
+    tmpl = join("templates", "build.tmpl.gradle")
+    if not exists(tmpl):
+        info("Tag: WARNING build.tmpl.gradle not found, signing key not pinned")
+        return
+    x = open(tmpl).read()
+    if "tagKs" in x:
+        return
+    block = (
+        "    def tagKs = file(System.getenv(\"TAG_DEBUG_KEYSTORE\") ?: (System.getProperty(\"user.home\") + \"/.android/debug.keystore\"))\n"
+        "    if (tagKs.exists()) {\n"
+        "        signingConfigs {\n"
+        "            debug {\n"
+        "                storeFile tagKs\n"
+        "                storePassword \"android\"\n"
+        "                keyAlias \"androiddebugkey\"\n"
+        "                keyPassword \"android\"\n"
+        "            }\n"
+        "        }\n"
+        "    }\n\n")
+    m = re.search(r"^[ \t]*buildTypes \{", x, re.M)
+    if not m:
+        info("Tag: WARNING buildTypes not found, signing key not pinned")
+        return
+    x = x[:m.start()] + block + x[m.start():]
+    x = re.sub(r"(buildTypes \{\s*debug \{)(\s*\})", r"\1\n            if (tagKs.exists()) { signingConfig signingConfigs.debug }\n        }", x, count=1)
+    open(tmpl, "w").write(x)
+    info("Tag: debug build pinned to ~/.android/debug.keystore")
