@@ -598,6 +598,11 @@ if HAVE_MAP:
 
         def on_touch_up(self, t):
             r = super().on_touch_up(t)
+            # Kivy delivers a grabbed touch's "up" twice (normal pass + grab pass): handle each touch only once,
+            # otherwise one tap placed two generators on the same spot.
+            if getattr(self, "_done_uid", None) == t.uid:
+                return r
+            self._done_uid = t.uid
             p0 = getattr(self, "_t0", None)
             if self.on_pick and p0 and self.collide_point(*t.pos) \
                     and abs(t.x - p0[0]) < dp(8) and abs(t.y - p0[1]) < dp(8):
