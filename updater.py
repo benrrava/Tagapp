@@ -80,10 +80,20 @@ def install(path):
                    Uri.parse("package:" + act.getPackageName()))
         act.startActivity(i)
         return "permission"
-    File = autoclass("java.io.File")
-    FileProvider = autoclass("androidx.core.content.FileProvider")
-    # authority is declared in the manifest by camerax_provider/gradle_options.py (<package>.tagfileprovider)
-    uri = FileProvider.getUriForFile(act, act.getPackageName() + ".tagfileprovider", File(path))
+    # Build the content:// Uri by hand (same shape FileProvider.getUriForFile makes). Looking up the FileProvider
+    # class itself fails from a background thread (pyjnius only sees system classes there); the provider declared in
+    # the manifest (camerax_provider/gradle_options.py) still serves the file when the installer asks for it.
+    auth = act.getPackageName() + ".tagfileprovider"
+    ext = act.getExternalFilesDir(None)
+    ext_root = str(ext.getAbsolutePath()) if ext else None
+    cache_root = str(act.getCacheDir().getAbsolutePath())
+    if ext_root and path.startswith(ext_root + "/"):
+        name, rel = "ext_files", path[len(ext_root) + 1:]
+    elif path.startswith(cache_root + "/"):
+        name, rel = "cache", path[len(cache_root) + 1:]
+    else:
+        raise RuntimeError("update file is outside the shared folders: " + path)
+    uri = Uri.parse("content://%s/%s/%s" % (auth, name, Uri.encode(rel, "/")))
     i = Intent(Intent.ACTION_VIEW)
     i.setDataAndType(uri, "application/vnd.android.package-archive")
     i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION)
