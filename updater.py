@@ -68,6 +68,33 @@ def download_dir():
     return str(d.getAbsolutePath())
 
 
+def diagnose(path):
+    """One line explaining the usual reasons for 'App not installed': signing key and version code of the installed app
+    vs. the downloaded APK."""
+    try:
+        import hashlib
+        from jnius import autoclass
+        act = autoclass("org.kivy.android.PythonActivity").mActivity
+        pm = act.getPackageManager()
+        flag = autoclass("android.content.pm.PackageManager").GET_SIGNING_CERTIFICATES
+
+        def look(info):
+            if info is None:
+                return None, None
+            signers = info.signingInfo.getApkContentsSigners()
+            raw = bytes(b & 0xFF for b in signers[0].toByteArray())
+            return hashlib.sha256(raw).hexdigest()[:10].upper(), info.versionCode
+
+        k_old, v_old = look(pm.getPackageInfo(act.getPackageName(), flag))
+        k_new, v_new = look(pm.getPackageArchiveInfo(path, flag))
+        if k_new is None:
+            return "DEBUG: the downloaded file can't be read as an app (bad or partial download)"
+        return "DEBUG: key %s -> %s (%s) | versionCode %s -> %s" % (
+            k_old, k_new, "same" if k_old == k_new else "DIFFERENT, this is why it fails", v_old, v_new)
+    except Exception as e:
+        return "DEBUG: could not compare (%s)" % str(e)[:80]
+
+
 def install(path):
     from jnius import autoclass
     act = autoclass("org.kivy.android.PythonActivity").mActivity

@@ -26,7 +26,6 @@ from kivy.utils import escape_markup, get_color_from_hex as hx
 from kivy.base import ExceptionHandler, ExceptionManager
 import traceback
 
-# hi
 
 def show_error(tb):
     """Show a crash traceback on screen (Android hides it otherwise). Safe to call from any thread."""
@@ -908,7 +907,7 @@ class TagApp(App):
                 if updater.install(path) == "permission":
                     say("Allow installs from TAG in the settings that just opened, then press Update now again.", True)
                 else:
-                    say("Installing... confirm in the system dialog.")
+                    say("Installing... confirm in the system dialog.\n" + updater.diagnose(path))
             except ImportError:  # not on Android
                 Clock.schedule_once(lambda dt: fail("updating only works on the phone"))
             except Exception as e:
