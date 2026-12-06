@@ -502,7 +502,7 @@ if HAVE_MAP:
                 Rectangle(texture=tex, pos=(x + dp(18), y - tex.height / 2), size=tex.size)
 
     class GenLayer(MapLayer):
-        """Generator spots: a 10 m wide ring and a label. Survivors' maps and the host's picker only, never the killer's."""
+        """Generator spots: a 10 m wide ring and a label. Shown on everyone's map (the killer's too) and the host's picker."""
         gens = None  # list of {"la", "lo", "d"}
         progress = True  # label with the repair count (the picker has nothing repaired yet)
 
@@ -2231,7 +2231,8 @@ class TagApp(App):
         col.add_widget(cap("Generators"))
         if self.host:
             col.add_widget(L("Survivors repair them: %d repairs each, and every repair takes %d s off the match timer. "
-                             "The killer never sees where they are." % (GEN_STEPS, GEN_CUT_MS // 1000), 14, MUTED))
+                             "Everyone sees where they are on the map, the killer too." % (GEN_STEPS, GEN_CUT_MS // 1000),
+                             14, MUTED))
             sp_g = SafeSpinner(text=gen_label(ng), values=[gen_label(n) for n in range(GEN_MAX + 1)])
             sp_g.bind(text=lambda i, v: self.set_ngen(v))
             col.add_widget(sp_g)
@@ -2239,9 +2240,6 @@ class TagApp(App):
                 col.add_widget(B("Place generators on map", self.pick_gens, kind="secondary"))
                 ok = min(placed, ng) >= ng
                 col.add_widget(L("%d of %d placed%s" % (min(placed, ng), ng, "" if ok else " - only the placed ones count"), 14, GREEN if ok else AMBER))
-                if not me.get("nk"):
-                    col.add_widget(L("You place them, so if you end up the killer you would know where they are. "
-                                     "Turn on 'Not the killer' above to avoid that.", 13, AMBER))
         else:
             col.add_widget(L("%s%s" % (gen_label(ng), (" (%d repairs each, %d s off the timer per repair)" % (
                 GEN_STEPS, GEN_CUT_MS // 1000)) if ng else ""), 14, MUTED))
@@ -2873,15 +2871,12 @@ class TagApp(App):
 
         live = LiveLayer()  # last-survivor reveal: the other side's live dot (empty the rest of the time)
         mv.add_layer(live)
-        genl = None
-        if not (me and me["role"] == "killer"):  # generators are drawn for survivors only: the killer never sees them
-            genl = GenLayer()
-            mv.add_layer(genl)
+        genl = GenLayer()  # generators are drawn for everyone, the killer included
+        mv.add_layer(genl)
 
         def upd(dt):  # move the "you" marker when a new GPS fix arrives, and the other side's live dot
-            if genl is not None:
-                genl.gens = gens_on(self.S) if self.S else []
-                genl.reposition()
+            genl.gens = gens_on(self.S) if self.S else []
+            genl.reposition()
             f = self.fresh_fix()
             if f and f[:2] != st["f"]:
                 st["f"] = f[:2]
