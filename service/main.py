@@ -318,6 +318,62 @@ def track_path(key, S):
     return os.path.join(TRACKS, name) if name else None
 
 
+# ---------- stun cue for the killer: a sound + a vibration when the stun starts and when it ends ----------
+# The killer's phone is usually in a pocket with the screen off, so this lives here (the service keeps running) and not
+# in the app. Vibration patterns are [wait, buzz, wait, buzz, ...] in milliseconds.
+SFX_DIR = os.path.join(os.path.dirname(os.path.abspath(TRACKS)), "sfx")
+STUN_VIBRATION = {"start": [0, 450, 120, 450, 120, 450],  # three long buzzes: "you were hit, you can't move"
+                  "end": [0, 120, 90, 120]}               # two short taps: "you are free, go"
+
+
+def vibrate(pattern):
+    """Vibrate with a [wait, buzz, wait, buzz...] pattern. Needs the VIBRATE permission (already in buildozer.spec)."""
+    try:
+        vib = svc.getSystemService(Context.VIBRATOR_SERVICE)
+        if vib is None or not vib.hasVibrator():
+            return
+        if SDK >= 26:
+            VibrationEffect = autoclass("android.os.VibrationEffect")
+            vib.vibrate(VibrationEffect.createWaveform(pattern, -1))  # -1 = don't repeat
+        else:
+            vib.vibrate(pattern, -1)
+    except Exception:
+        log("vibrate failed", traceback.format_exc())
+
+
+def play_cue(name):
+    """Play sfx/<name>.ogg once on its own thread, so it never delays the main loop or the song."""
+    path = os.path.join(SFX_DIR, name + ".ogg")
+
+    def run():
+        p = None
+        try:
+            MediaPlayer = autoclass("android.media.MediaPlayer")
+            p = MediaPlayer()
+            p.setDataSource(path)
+            p.prepare()
+            p.setVolume(1.0, 1.0)
+            p.start()
+            time.sleep(p.getDuration() / 1000.0 + 0.3)
+        except Exception:
+            log("cue sound failed", path, traceback.format_exc())
+        finally:
+            if p is not None:
+                for fn in ("stop", "release"):
+                    try:
+                        getattr(p, fn)()
+                    except Exception:
+                        pass
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def stun_cue(kind):
+    log("stun cue:", kind)
+    vibrate(STUN_VIBRATION[kind])
+    play_cue("stun_" + kind)
+
+
 # ---------- game state (same MQTT room as the app) ----------
 st = {"S": None}
 
@@ -676,6 +732,7 @@ def main():
     last_vol = None
     got_state = False
     preloading = False
+    stun_until, was_stunned = None, False  # killer's stun cue: the stun end time last seen, and whether it was running
     while True:
         time.sleep(0.25)  # was 1 s: the song can start up to a second late with a 1 s poll
         try:
@@ -704,6 +761,16 @@ def main():
                 continue
             h = ms() + ctl.get("off", OFF)
             killer = me["role"] == "killer"
+            if killer:  # sound + vibration when a stun starts and when it wears off
+                until = (S.get("stun") or {}).get("until", 0)
+                now_stunned = h < until
+                if stun_until is None:  # first look at the game: don't announce a stun that was already running
+                    pass
+                elif until != stun_until and now_stunned:  # a new stun (a second one while stunned also re-announces)
+                    stun_cue("start")
+                elif was_stunned and not now_stunned:
+                    stun_cue("end")
+                stun_until, was_stunned = until, now_stunned
             title = "TAG - " + ("you are the KILLER" if killer else "Survivor")
             text = status_of(S, me, h)
             timed = S.get("len", 15) != 0 or bool(S.get("lm_cut"))  # an infinite match only gets a countdown once the last-survivor timer cuts it short

@@ -78,6 +78,7 @@ LMS_PRESETS = [60, 90, 120, 180, 300]  # seconds
 LMS_REV_PRESETS = [20, 30, 45, 60, 90, 120]  # seconds
 LMS_SHARE_EVERY = 2000  # while the live location is shared, each side sends its position this often (ms)
 STUN_RANGE = 30  # metres: a stun only lands if the killer is this close (the killer's phone measures it, nobody taps)
+STUN_VIBRATION = {"start": [0, 450, 120, 450, 120, 450], "end": [0, 120, 90, 120]}  # killer's stun cue, [wait, buzz, wait, buzz...] ms (keep in sync with service/main.py)
 DOWN_RANGE = 60  # metres: "I'm caught" is only accepted if the killer is this close (guards against stray presses)
 CHECK_TIMEOUT = 8000  # ms to wait for the killer's phone to answer a distance check
 TRACK_MS = 10000  # tracker: how long the killer shows up live
@@ -684,6 +685,7 @@ class TagApp(App):
         self.load_settings()
         self.held = self._pending = False  # a Talk button is held down / a screen rebuild is waiting
         self.svc = None  # background service (music + notification timer) while a game is running
+        self._stun_until, self._stunned = None, False  # killer's stun cue (only used when the service isn't running)
         self.music_err = ""  # why the song isn't playing (shown on the killer's screen)
         self.svc_music_failed = False  # the service reported it can't play the song: the app plays it itself
         self._music_mtime = 0
@@ -1257,6 +1259,42 @@ class TagApp(App):
         """Metres to the other side's live position, or None if either position is unknown."""
         f, lp = self.fresh_fix(), self.lpos
         return dist_m(f, (lp["la"], lp["lo"])) if f and lp else None
+
+    def vibrate(self, pattern):
+        """Vibrate with a [wait, buzz, wait, buzz...] pattern in ms (Android only; the PC has no motor)."""
+        try:
+            from jnius import autoclass
+        except ImportError:
+            return
+        try:
+            act = autoclass("org.kivy.android.PythonActivity").mActivity
+            vib = act.getSystemService("vibrator")
+            if vib is None or not vib.hasVibrator():
+                return
+            if autoclass("android.os.Build$VERSION").SDK_INT >= 26:
+                vib.vibrate(autoclass("android.os.VibrationEffect").createWaveform(pattern, -1))  # -1 = no repeat
+            else:
+                vib.vibrate(pattern, -1)
+        except Exception:
+            print(traceback.format_exc(), flush=True)
+
+    def stun_cue_tick(self, h, me):
+        """Killer: sound + vibration when a stun starts and when it ends. While the background service runs it does
+        this itself (and it works with the screen off), so this only covers the PC and a phone without the service."""
+        if self.svc or me["role"] != "killer":
+            self._stun_until, self._stunned = None, False
+            return
+        until = (self.S.get("stun") or {}).get("until", 0)
+        now = h < until
+        if self._stun_until is None:  # first look at the game: don't announce a stun that was already running
+            pass
+        elif until != self._stun_until and now:  # a new stun (a second one while stunned also re-announces)
+            self.vibrate(STUN_VIBRATION["start"])
+            self.play_sfx("stun_start")
+        elif self._stunned and not now:
+            self.vibrate(STUN_VIBRATION["end"])
+            self.play_sfx("stun_end")
+        self._stun_until, self._stunned = until, now
 
     def play_sfx(self, name, semis=0):
         """Play sfx/<name>.* once, `semis` semitones lower (Android; on the PC it plays at the original pitch).
@@ -2643,8 +2681,10 @@ class TagApp(App):
             self.tpos, self._tp_t = None, 0
             self.pings, self._ping_arm = [], 0
             self._preloaded = False
+            self._stun_until, self._stunned = None, False
             return self.audio(None)
         h, me = self.hnow(), S["players"][self.me]
+        self.stun_cue_tick(h, me)
         self.check_svc_music()
         self.check_svc_voice()
         if not self._preloaded and (not self.svc or self.svc_music_failed):
