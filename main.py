@@ -851,7 +851,7 @@ class TagApp(App):
 
     def update_popup(self, rel):
         box = BoxLayout(orientation="vertical", spacing=dp(10), padding=[dp(6), dp(10), dp(6), dp(6)])
-        pop = popup("Update available", box, size_hint=(.92, None), height=dp(380))
+        pop = popup("Update available", box, size_hint=(.92, None), height=dp(420))
         mb = rel["size"] / 1048576.0
         notes = rel["notes"][:300]
         msg = L("Build %d is out (you have build %d)%s.%s" % (rel["build"], BUILD, ", %.0f MB" % mb if mb else "",
@@ -867,8 +867,15 @@ class TagApp(App):
         go = B("Update now", on_go, kind="good")
         later = B("Later", lambda b: pop.dismiss(), kind="secondary")
         pop.bind(on_dismiss=lambda *x: st.update(cancel=True))
-        for w in (msg, Widget(), status, go, later):
+        for w in (msg, status, go, later):
             box.add_widget(w)
+
+        def fit(*a):  # grow with the text (error lines etc.) so nothing spills over the title
+            h = sum(c.height for c in box.children) + box.spacing * (len(box.children) - 1) + box.padding[1] + box.padding[3]
+            pop.height = min(h + dp(70), Window.height * .9)
+        for w in (msg, status):
+            w.bind(height=fit)
+        Clock.schedule_once(fit, 0)
         pop.open()
 
     def do_update(self, rel, status, go, later, pop, st):

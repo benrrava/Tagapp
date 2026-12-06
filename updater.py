@@ -80,10 +80,12 @@ def install(path):
                    Uri.parse("package:" + act.getPackageName()))
         act.startActivity(i)
         return "permission"
-    StrictMode = autoclass("android.os.StrictMode")
-    StrictMode.setVmPolicy(autoclass("android.os.StrictMode$VmPolicy$Builder")().build())  # allow file:// Uris
+    File = autoclass("java.io.File")
+    FileProvider = autoclass("androidx.core.content.FileProvider")
+    # authority is declared in the manifest by camerax_provider/gradle_options.py (<package>.tagfileprovider)
+    uri = FileProvider.getUriForFile(act, act.getPackageName() + ".tagfileprovider", File(path))
     i = Intent(Intent.ACTION_VIEW)
-    i.setDataAndType(Uri.fromFile(autoclass("java.io.File")(path)), "application/vnd.android.package-archive")
+    i.setDataAndType(uri, "application/vnd.android.package-archive")
     i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION)
     act.startActivity(i)
     return "ok"
