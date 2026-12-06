@@ -79,6 +79,18 @@ LMS_REV_PRESETS = [20, 30, 45, 60, 90, 120]  # seconds
 LMS_SHARE_EVERY = 2000  # while the live location is shared, each side sends its position this often (ms)
 STUN_RANGE = 30  # metres: a stun only lands if the killer is this close (the killer's phone measures it, nobody taps)
 STUN_VIBRATION = {"start": [0, 450, 120, 450, 120, 450], "end": [0, 120, 90, 120]}  # killer's stun cue, [wait, buzz, wait, buzz...] ms (keep in sync with service/main.py)
+GEN_RADIUS = 5  # metres: a generator spot is 10 m wide (a circle with a 5 m radius)
+GEN_STEPS = 5  # repair minigames needed to finish one generator
+GEN_CUT_MS = 2000  # every finished minigame takes this much off the match timer
+GEN_GRACE_MS = 1000  # leaving the spot cancels the minigame unless you are back within this time
+GEN_MAX = 10  # most generators the host can ask for
+GEN_HITS = 3  # skill-check hits in a row that make up one minigame (a miss starts the count again)
+GEN_ZONE = 46  # width of the green zone on the dial, degrees
+GEN_TOL = 5  # degrees of forgiveness either side of the green zone
+GEN_SPEED = 210  # needle speed, degrees per second
+GEN_FIX_MAX_AGE = 5000  # ms: a GPS fix older than this can't prove you are on the spot
+GEN_GPS_SLACK = 5  # metres of benefit of the doubt when the GPS reports it is inaccurate (0 = strict 10 m circle)
+GPS_MIN_TIME = 1000  # ms between GPS fixes (was 2000: the 1 second "come back" window needs faster fixes)
 DOWN_RANGE = 60  # metres: "I'm caught" is only accepted if the killer is this close (guards against stray presses)
 CHECK_TIMEOUT = 8000  # ms to wait for the killer's phone to answer a distance check
 TRACK_MS = 10000  # tracker: how long the killer shows up live
@@ -216,6 +228,46 @@ class SafeSpinner(_Fill, Spinner):
                 pass
 
 
+class Dial(Widget):
+    """Repair minigame dial: a ring, a green zone and a sweeping needle. Angles are degrees, clockwise from the top."""
+    ang = 0.0
+    zone = None  # (centre angle, width) of the green zone
+    on_tap = None
+
+    def __init__(self, **k):
+        super().__init__(**k)
+        self.bind(pos=self.redraw, size=self.redraw)
+
+    def redraw(self, *a):
+        self.canvas.clear()
+        cx, cy = self.center
+        r = min(self.width, self.height) * .42
+
+        def pt(a, rr):
+            return cx + rr * sin(radians(a)), cy + rr * cos(radians(a))
+        with self.canvas:
+            Color(*SURF2)
+            Ellipse(pos=(cx - r, cy - r), size=(2 * r, 2 * r))
+            if self.zone:
+                c, w = self.zone
+                pts = []
+                for k in range(21):
+                    pts += list(pt(c - w / 2 + w * k / 20, r))
+                Color(*GREEN)
+                Line(points=pts, width=dp(10))
+            Color(*TEXT)
+            Line(circle=(cx, cy, r), width=dp(2))
+            Color(*RED_T)
+            Line(points=[cx, cy] + list(pt(self.ang, r)), width=dp(4))
+            Ellipse(pos=(cx - dp(8), cy - dp(8)), size=(dp(16), dp(16)))
+
+    def on_touch_down(self, t):
+        if self.on_tap and self.collide_point(*t.pos):
+            self.on_tap()
+            return True
+        return super().on_touch_down(t)
+
+
 def scroller(**k):
     """ScrollView with a visible scrollbar (drag the bar or the content). The bar only appears when the content
     is taller than the space, so a short screen looks the same as before."""
@@ -279,6 +331,15 @@ def endless(S):
 def counts_down(S):
     """The match timer counts down, unless the match is infinite and the last-survivor timer hasn't cut it short."""
     return not endless(S) or bool(S.get("lm_cut"))
+
+
+def gens_on(S):
+    """The generators in this game: the spots the host placed, at most as many as the host asked for."""
+    return (S.get("gens") or [])[: int(S.get("ngen") or 0)]
+
+
+def gen_label(n):
+    return "No generators" if n == 0 else ("1 generator" if n == 1 else "%d generators" % n)
 
 
 def time_table(kind):
@@ -439,6 +500,35 @@ if HAVE_MAP:
                 Rectangle(pos=(x + dp(14), y - tex.height / 2 - dp(2)), size=(tex.width + dp(8), tex.height + dp(4)))
                 Color(1, 1, 1, a)
                 Rectangle(texture=tex, pos=(x + dp(18), y - tex.height / 2), size=tex.size)
+
+    class GenLayer(MapLayer):
+        """Generator spots: a 10 m wide ring and a label. Survivors' maps and the host's picker only, never the killer's."""
+        gens = None  # list of {"la", "lo", "d"}
+        progress = True  # label with the repair count (the picker has nothing repaired yet)
+
+        def reposition(self):
+            mv = self.parent
+            self.canvas.clear()
+            if not (mv and self.gens):
+                return
+            with self.canvas:
+                for n, g in enumerate(self.gens, 1):
+                    done = g.get("d", 0) >= GEN_STEPS
+                    pts = []
+                    for la, lo in area_ring({"la": g["la"], "lo": g["lo"], "r": GEN_RADIUS}, 20):
+                        pts += list(mv.get_window_xy_from(la, lo, mv.zoom))
+                    Color(*(GREEN if done else AMBER))
+                    Line(points=pts, width=dp(2), close=True)
+                    x, y = mv.get_window_xy_from(g["la"], g["lo"], mv.zoom)
+                    Ellipse(pos=(x - dp(6), y - dp(6)), size=(dp(12), dp(12)))
+                    txt = ("G%d  %d/%d" % (n, g.get("d", 0), GEN_STEPS)) if self.progress else ("G%d" % n)
+                    lab = CoreLabel(text=txt, font_size=sp(13), bold=True)
+                    lab.refresh()
+                    tex = lab.texture
+                    Color(0, 0, 0, .7)
+                    Rectangle(pos=(x + dp(10), y - tex.height / 2 - dp(2)), size=(tex.width + dp(8), tex.height + dp(4)))
+                    Color(1, 1, 1, 1)
+                    Rectangle(texture=tex, pos=(x + dp(14), y - tex.height / 2), size=tex.size)
 
     class PickMap(MapView):
         """Map where a tap (not a drag) calls on_pick(lat, lon)."""
@@ -686,6 +776,8 @@ class TagApp(App):
         self.held = self._pending = False  # a Talk button is held down / a screen rebuild is waiting
         self.svc = None  # background service (music + notification timer) while a game is running
         self._stun_until, self._stunned = None, False  # killer's stun cue (only used when the service isn't running)
+        self.genbtn = None  # the "Repair generator" button on a survivor's play screen
+        self._gen_game = None  # the repair minigame that is open, if any
         self.music_err = ""  # why the song isn't playing (shown on the killer's screen)
         self.svc_music_failed = False  # the service reported it can't play the song: the app plays it itself
         self._music_mtime = 0
@@ -1076,7 +1168,7 @@ class TagApp(App):
         try:
             from plyer import gps
             gps.configure(on_location=self.on_loc, on_status=lambda *a, **k: None)
-            gps.start(minTime=2000, minDistance=0)
+            gps.start(minTime=GPS_MIN_TIME, minDistance=0)
             self.gps_ok = True
         except Exception:  # radar just stays off; the game still works
             print(traceback.format_exc(), flush=True)
@@ -1587,12 +1679,29 @@ class TagApp(App):
                     p["used"] = 1
                     S.setdefault("trk", {})[i] = ms() + TRACK_MS
                     self.rs_event("%s tracked the killer" % p["n"])
+            elif t == "gen" and p["role"] == "surv" and not p["down"]:  # a survivor finished a repair minigame
+                self.gen_progress(p, m.get("g"))
             elif t == "chk_res":  # the killer's phone measured a distance
                 c = self._chk.pop(m.get("q"), None)
                 if c and p["role"] == "killer":
                     self.apply_check(c, m.get("d"))
             self.check()
         self.pub_state()
+
+    def gen_progress(self, p, gi):
+        """Host: one repair minigame of generator gi was finished. It counts, and takes GEN_CUT_MS off the match timer."""
+        S = self.S
+        gens = gens_on(S)
+        if not isinstance(gi, int) or not 0 <= gi < len(gens) or ms() < S["start"]:
+            return
+        g = gens[gi]
+        if g.get("d", 0) >= GEN_STEPS:
+            return
+        g["d"] = g.get("d", 0) + 1
+        if counts_down(S):  # an infinite match has no timer to shorten until the last-survivor cut
+            S["end"] -= GEN_CUT_MS
+        if g["d"] >= GEN_STEPS:
+            self.rs_event("%s finished generator %d" % (p["n"], gi + 1))
 
     def do_down(self, i):
         S = self.S
@@ -1749,6 +1858,8 @@ class TagApp(App):
         S.update(phase="lobby", last=win, lm=False, lm_at=0, lm_cut=0, sreq=None, stun={"until": 0}, trk={}, start=0,
                  rel=0, end=0)
         self.toks.clear()
+        for g in S.get("gens") or []:
+            g["d"] = 0
         for p in S["players"].values():
             p.update(role="surv", down=0, used=0)
 
@@ -1805,6 +1916,8 @@ class TagApp(App):
         if ln > 0:
             rel = min(rel, end - 10000)
         self._chk.clear()
+        for g in S.get("gens") or []:
+            g["d"] = 0
         S.update(phase="play", last=None, rstats=None, start=t, rel=rel, end=end, trk={})
         self.check()
         self.pub_state()
@@ -1839,7 +1952,8 @@ class TagApp(App):
     def do_host(self, *a):
         self.S = {"phase": "lobby", "players": {}, "lm": False, "lm_at": 0,
                   "stun": {"until": 0}, "start": 0, "rel": 0, "end": 0, "area": None, "sreq": None,
-                  "len": 15, "relsec": 20, "lmsec": LMS_SEC, "lmrev": LMS_REV, "lm_cut": 0, "trk": {}}
+                  "len": 15, "relsec": 20, "lmsec": LMS_SEC, "lmrev": LMS_REV, "lm_cut": 0, "trk": {},
+                  "gens": [], "ngen": 0}
         self.go("".join(random.choices(string.ascii_uppercase, k=5)), True)
 
     def do_join(self, *a):
@@ -2113,6 +2227,24 @@ class TagApp(App):
             col.add_widget(L("Match length: %s\nKiller released after: %s\nLast survivor: timer cut to %s, live "
                              "locations for %s" % (len_label(ln), rel_label(rs), rel_label(ls), rel_label(lr)),
                              14, MUTED))
+        ng, placed = int(S.get("ngen") or 0), len(S.get("gens") or [])
+        col.add_widget(cap("Generators"))
+        if self.host:
+            col.add_widget(L("Survivors repair them: %d repairs each, and every repair takes %d s off the match timer. "
+                             "The killer never sees where they are." % (GEN_STEPS, GEN_CUT_MS // 1000), 14, MUTED))
+            sp_g = SafeSpinner(text=gen_label(ng), values=[gen_label(n) for n in range(GEN_MAX + 1)])
+            sp_g.bind(text=lambda i, v: self.set_ngen(v))
+            col.add_widget(sp_g)
+            if ng:
+                col.add_widget(B("Place generators on map", self.pick_gens, kind="secondary"))
+                ok = min(placed, ng) >= ng
+                col.add_widget(L("%d of %d placed%s" % (min(placed, ng), ng, "" if ok else " - only the placed ones count"), 14, GREEN if ok else AMBER))
+                if not me.get("nk"):
+                    col.add_widget(L("You place them, so if you end up the killer you would know where they are. "
+                                     "Turn on 'Not the killer' above to avoid that.", 13, AMBER))
+        else:
+            col.add_widget(L("%s%s" % (gen_label(ng), (" (%d repairs each, %d s off the timer per repair)" % (
+                GEN_STEPS, GEN_CUT_MS // 1000)) if ng else ""), 14, MUTED))
         if self.host:
             n = len(S["players"])
             if n < 2:
@@ -2124,6 +2256,7 @@ class TagApp(App):
     def play(self, S, me):
         r = self.body
         killer = me["role"] == "killer"
+        self.genbtn = None
         r.add_widget(self.topbar("YOU ARE THE KILLER" if killer else "SURVIVOR", RED_T if killer else GREEN))
         self.timer = L("", 72, bold=True, align="center")
         r.add_widget(self.timer)
@@ -2179,6 +2312,10 @@ class TagApp(App):
             r.add_widget(Widget())
         else:
             r.add_widget(Widget())
+            if gens_on(S):  # generators exist: the repair button (its text and colour follow your position)
+                self.genbtn = B("", self.use_gen, kind="secondary", height=dp(64))
+                r.add_widget(self.genbtn)
+                self.gen_tick(S, me)
             if me["cls"] == "healer" and not used and not me["down"]:
                 r.add_widget(B("Revive: scan QR", self.scan, kind="good", height=dp(64)))
                 r.add_widget(B("Revive: type code", self.type_code, kind="secondary"))
@@ -2543,6 +2680,140 @@ class TagApp(App):
         pop.open()
         Clock.schedule_once(lambda dt: setattr(ti, "focus", True), .3)
 
+    # ---------- generators (survivors): stand on the spot, play the minigame, the match timer shrinks ----------
+    def on_gen(self, g):
+        """True if my latest GPS fix is on generator g's 10 m spot. A fix that is too old proves nothing, so it counts
+        as 'not there'; a fix that says it is inaccurate gets up to GEN_GPS_SLACK metres of benefit of the doubt."""
+        f = self.fix
+        if not f or ms() - f[3] > GEN_FIX_MAX_AGE:
+            return False
+        slack = min(f[2] or 0, GEN_GPS_SLACK)
+        return dist_m(f, (g["la"], g["lo"])) - slack <= GEN_RADIUS
+
+    def gen_near(self):
+        """Index of an unfinished generator I am standing on, or None."""
+        for n, g in enumerate(gens_on(self.S)):
+            if g.get("d", 0) < GEN_STEPS and self.on_gen(g):
+                return n
+        return None
+
+    def gen_tick(self, S, me):
+        """Keep the Repair button's text and colour up to date as the survivor walks around."""
+        b = self.genbtn
+        if b is None or b.parent is None:
+            return
+        gens = gens_on(S)
+        n = self.gen_near()
+        if n is not None:
+            txt, on = "Repair generator %d  (%d/%d)" % (n + 1, gens[n].get("d", 0), GEN_STEPS), True
+        else:
+            fin = sum(1 for g in gens if g.get("d", 0) >= GEN_STEPS)
+            txt = ("All generators repaired" if fin >= len(gens) else
+                   "Generators repaired: %d/%d - find the next one" % (fin, len(gens)))
+            on = False
+        if b.text != txt:
+            b.text = txt
+        if getattr(b, "_on", None) != on:
+            b._on = on
+            b.bg = hx("#2E8F63") if on else SURF2
+            b._fc.rgb = list(b.bg[:3])
+
+    def use_gen(self, btn):
+        S = self.S
+        me = S and S["players"].get(self.me)
+        if not me or me["role"] == "killer" or me["down"] or S["phase"] != "play" or self._gen_game:
+            return
+        n = self.gen_near()
+        if n is None:
+            self._toast = ("Walk onto a generator first - they are on your map.", ms() + 4000, AMBER)
+            return
+        if self.hnow() < S["start"]:
+            self._toast = ("The game hasn't started yet.", ms() + 3000, AMBER)
+            return
+        self.gen_game(n)
+
+    def gen_game(self, gi):
+        """The repair minigame: a needle sweeps the dial, tap when it is over the green zone, GEN_HITS times in a row
+        (a miss starts over). Leave the spot and you have GEN_GRACE_MS to be back, or the minigame is cancelled (the
+        repairs already finished stay)."""
+        S = self.S
+        st = {"ang": 0.0, "hits": 0, "out": None, "lock": 0, "end": False}
+        dial = Dial()
+        hits = L("", 20, bold=True, align="center")
+        warn = L("", 15, AMBER, bold=True, align="center")
+
+        def new_zone():  # at least 80 degrees ahead of the needle, so tapping at once can't hit it
+            dial.zone = ((st["ang"] + random.uniform(80, 280)) % 360, GEN_ZONE)
+
+        def paint_hits():
+            hits.text = "Hits in a row: %d / %d" % (st["hits"], GEN_HITS)
+
+        def close(msg=None, col=AMBER):
+            if st["end"]:
+                return
+            st["end"] = True
+            ev.cancel()
+            pop.dismiss()
+            if msg:
+                self._toast = (msg, ms() + 4000, col)
+
+        def finish():
+            self.send(t="gen", g=gi)
+            self.vibrate([0, 60, 60, 60, 60, 160])
+            close("Repair done! -%d s on the match timer." % (GEN_CUT_MS // 1000), GREEN)
+
+        def tap(*a):
+            if st["end"] or ms() < st["lock"]:
+                return
+            c, w = dial.zone
+            if abs((st["ang"] - c + 180) % 360 - 180) <= w / 2 + GEN_TOL:
+                st["hits"] += 1
+                self.vibrate([0, 40])
+                if st["hits"] >= GEN_HITS:
+                    return finish()
+            else:
+                st["hits"], st["lock"] = 0, ms() + 350  # a miss: start the count again, brief pause
+                self.vibrate([0, 140])
+            new_zone()
+            paint_hits()
+
+        def frame(dt):
+            if st["end"]:
+                return False
+            S2 = self.S
+            me = (S2 or {}).get("players", {}).get(self.me)
+            g = (gens_on(S2) if S2 else [])[gi:gi + 1]
+            if (not S2 or S2["phase"] != "play" or not me or me["down"] or me["role"] == "killer" or not g
+                    or g[0].get("d", 0) >= GEN_STEPS):
+                return close()  # the round ended, you went down, or the generator was finished by someone else
+            st["ang"] = (st["ang"] + GEN_SPEED * dt) % 360
+            dial.ang = st["ang"]
+            dial.redraw()
+            if self.on_gen(g[0]):
+                st["out"], warn.text = None, ""
+            else:
+                now = ms()
+                st["out"] = st["out"] or now
+                left = GEN_GRACE_MS - (now - st["out"])
+                if left <= 0:
+                    return close("Repair cancelled: you left the generator area.")
+                warn.text = "Get back on the generator! %.1f s" % (left / 1000.0)
+
+        dial.on_tap = tap
+        box = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(6))
+        for w in (dial, hits, warn, B("TAP", tap, kind="good", height=dp(76)),
+                  B("Cancel", lambda b: close(), kind="secondary")):
+            box.add_widget(w)
+        d = (gens_on(S)[gi] if gi < len(gens_on(S)) else {}).get("d", 0)
+        pop = popup("Generator %d  -  repair %d of %d" % (gi + 1, min(d + 1, GEN_STEPS), GEN_STEPS), box,
+                    size_hint=(.94, .88), auto_dismiss=False)
+        self._gen_game = pop
+        pop.bind(on_dismiss=lambda *x: setattr(self, "_gen_game", None))
+        new_zone()
+        paint_hits()
+        ev = Clock.schedule_interval(frame, 1 / 60.0)
+        pop.open()
+
     # ---------- map ----------
     def no_map(self):
         box = BoxLayout(orientation="vertical", spacing=dp(10), padding=dp(10))
@@ -2602,8 +2873,15 @@ class TagApp(App):
 
         live = LiveLayer()  # last-survivor reveal: the other side's live dot (empty the rest of the time)
         mv.add_layer(live)
+        genl = None
+        if not (me and me["role"] == "killer"):  # generators are drawn for survivors only: the killer never sees them
+            genl = GenLayer()
+            mv.add_layer(genl)
 
         def upd(dt):  # move the "you" marker when a new GPS fix arrives, and the other side's live dot
+            if genl is not None:
+                genl.gens = gens_on(self.S) if self.S else []
+                genl.reposition()
             f = self.fresh_fix()
             if f and f[:2] != st["f"]:
                 st["f"] = f[:2]
@@ -2623,6 +2901,76 @@ class TagApp(App):
         ev = Clock.schedule_interval(upd, .5)
         pop.bind(on_dismiss=lambda *x: ev.cancel())
         upd(0)
+        pop.open()
+
+    def set_ngen(self, label):
+        """Host: how many generators the game has (from the spinner)."""
+        try:
+            n = int(label.split()[0])
+        except ValueError:  # "No generators"
+            n = 0
+        with self.lock:
+            if self.S and self.S["phase"] == "lobby" and self.S.get("ngen") != n:
+                self.S["ngen"] = n
+                self.pub_state()
+
+    def pick_gens(self, *a):
+        """Host: tap the map to place the generators, one 10 m wide spot per tap, up to the amount chosen."""
+        if not HAVE_MAP:
+            return self.no_map()
+        S = self.S
+        want = int(S.get("ngen") or 0)
+        if want < 1:
+            return
+        st = {"g": [{"la": g["la"], "lo": g["lo"], "d": 0} for g in (S.get("gens") or [])[:want]]}
+        mv = self.map_view(S.get("area"), PickMap)
+        lyr = GenLayer()
+        lyr.gens, lyr.progress = st["g"], False
+        mv.add_layer(lyr)
+        info = L("", 14, MUTED, align="center")
+
+        def paint(msg=None):
+            n = len(st["g"])
+            info.text = msg or (("Tap the map to place generator %d of %d (each spot is %d m wide)." % (
+                n + 1, want, GEN_RADIUS * 2)) if n < want else "All %d placed. Save, or Undo to move one." % want)
+            lyr.reposition()
+
+        def pick(la, lo):
+            a = S.get("area")
+            if len(st["g"]) >= want:
+                return paint("All %d are placed - Undo one to move it." % want)
+            if a and dist_m((la, lo), (a["la"], a["lo"])) > a["r"]:
+                return paint("That spot is outside the play area.")
+            st["g"].append({"la": round(la, 6), "lo": round(lo, 6), "d": 0})
+            paint()
+
+        def undo(b):
+            if st["g"]:
+                st["g"].pop()
+            paint()
+
+        def clear(b):
+            st["g"].clear()
+            paint()
+
+        def save(b):
+            with self.lock:
+                self.S["gens"] = [{"la": g["la"], "lo": g["lo"], "d": 0} for g in st["g"]]
+                self.pub_state()
+            pop.dismiss()
+        mv.on_pick = pick
+        row = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(8))
+        row.add_widget(B("Save", save, kind="good"))
+        row.add_widget(B("Undo", undo, kind="secondary"))
+        row.add_widget(B("Clear", clear, kind="secondary"))
+        row.add_widget(B("Back", lambda b: pop.dismiss(), kind="secondary"))
+        box = BoxLayout(orientation="vertical", spacing=dp(8))
+        tinfo = L("Checking map tiles...", 12, MUTED, align="center")
+        tile_probe(lambda m: setattr(tinfo, "text", m))
+        for w in (info, mv, tinfo, row):
+            box.add_widget(w)
+        pop = popup("Generators", box, size_hint=(.96, .94))
+        paint()
         pop.open()
 
     def pick_area(self, *a):
@@ -2695,6 +3043,8 @@ class TagApp(App):
             return self.audio(None)
         h, me = self.hnow(), S["players"][self.me]
         self.stun_cue_tick(h, me)
+        if self.genbtn is not None:
+            self.gen_tick(S, me)
         self.check_svc_music()
         self.check_svc_voice()
         if not self._preloaded and (not self.svc or self.svc_music_failed):
