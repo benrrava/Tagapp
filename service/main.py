@@ -708,7 +708,7 @@ def main():
             text = status_of(S, me, h)
             if (title, text) != last:  # the countdown ticks by itself; only repost when the status changes
                 last = (title, text)
-                notify(title, text, S["end"] - ctl.get("off", OFF))
+                notify(title, text, None if S.get("len", 15) == 0 else S["end"] - ctl.get("off", OFF))  # no countdown in an infinite match
 
             # get the songs ready while the countdown runs: this round's songs first (killer theme only for the
             # killer), then the head of every other song in the tracks folder too

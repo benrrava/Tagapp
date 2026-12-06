@@ -19,7 +19,8 @@ from kivy.uix.slider import Slider
 from kivy.uix.anchorlayout import AnchorLayout
 from kivy.uix.widget import Widget
 from kivy.core.window import Window
-from kivy.graphics import Color, Line, RoundedRectangle
+from kivy.core.text import Label as CoreLabel
+from kivy.graphics import Color, Ellipse, Line, Rectangle, RoundedRectangle
 from kivy.metrics import dp, sp
 from kivy.utils import escape_markup, get_color_from_hex as hx
 from kivy.base import ExceptionHandler, ExceptionManager
@@ -55,6 +56,15 @@ ExceptionManager.add_handler(_ShowErrors())
 BROKER, PFX = "broker.hivemq.com", "dbdtag/"
 CLASSES = ["survivor", "stunner", "healer"]
 QUIET_LAST, QUIET_VOL = 60000, 0.5  # final minute (ms): song volume drops to 50%
+try:  # build number: the GitHub workflow writes version.py (see UPDATER.md); 0 = a local build
+    from version import BUILD
+except Exception:
+    BUILD = 0
+UPDATE_REPO = "benrrava/Tagapp"  # GitHub "owner/repo" whose latest Release holds the APK; leave as is to switch the updater off
+PING_MAX = 3  # killer: survivor location pings per match
+INF_MS = 10 * 365 * 86400 * 1000  # "infinite" match: the end is ten years away
+LEN_PRESETS = [5, 10, 15, 20, 30, 45, 60, 90, 0]  # match length in minutes, 0 = infinite
+REL_PRESETS = [10, 20, 30, 60, 120, 180, 300]  # seconds until the killer is released
 RADAR_EVERY = 30000  # killer position ping interval (ms)
 RADAR_BANDS = [(15, "RIGHT HERE"), (40, "VERY CLOSE"), (80, "CLOSE"), (150, "NEAR"), (250, "MEDIUM"),
                (400, "FAR"), (700, "VERY FAR")]  # metres; beyond = NOWHERE NEAR
@@ -237,6 +247,18 @@ def ms():
     return time.time() * 1000
 
 
+def len_label(m):
+    return "Infinite" if m == 0 else "%d min" % m
+
+
+def rel_label(sec):
+    return "%d min" % (sec // 60) if sec >= 60 and sec % 60 == 0 else "%d s" % sec
+
+
+def endless(S):
+    return S.get("len", 15) == 0
+
+
 def fmt_t(sec):
     """Seconds -> mm:ss."""
     return "%02d:%02d" % divmod(int(max(0, sec or 0)), 60)
@@ -335,6 +357,33 @@ if HAVE_MAP:
             with self.canvas:
                 Color(*RED_T)
                 Line(points=pts, width=dp(2), close=True)
+
+    class PingLayer(MapLayer):
+        """The killer's survivor pings: dots that never fade, each labelled with name, ping number and when it was used."""
+        pings = None
+
+        def reposition(self):
+            mv = self.parent
+            self.canvas.clear()
+            if not (mv and self.pings):
+                return
+            with self.canvas:
+                for p in self.pings:
+                    for q in p["pts"]:
+                        if q.get("la") is None:
+                            continue
+                        x, y = mv.get_window_xy_from(q["la"], q["lo"], mv.zoom)
+                        Color(*(RED_T if q.get("down") else AMBER))
+                        Ellipse(pos=(x - dp(8), y - dp(8)), size=(dp(16), dp(16)))
+                        Color(0, 0, 0, 1)
+                        Line(circle=(x, y, dp(8)), width=dp(1.2))
+                        lab = CoreLabel(text="%s  #%d  %s" % (q["n"], p["n"], fmt_t(p["t"])), font_size=sp(13), bold=True)
+                        lab.refresh()
+                        tex = lab.texture
+                        Color(0, 0, 0, .7)
+                        Rectangle(pos=(x + dp(10), y - tex.height / 2 - dp(2)), size=(tex.width + dp(8), tex.height + dp(4)))
+                        Color(1, 1, 1, 1)
+                        Rectangle(texture=tex, pos=(x + dp(14), y - tex.height / 2), size=tex.size)
 
     class PickMap(MapView):
         """Map where a tap (not a drag) calls on_pick(lat, lon)."""
@@ -563,6 +612,9 @@ class TagApp(App):
         self.fix = None  # latest own GPS fix: (lat, lon, accuracy, local ms)
         self.gps_ok = self._gps_on = False
         self.kpos = None  # latest killer-distance reading (survivors)
+        self.pings = []  # killer: this match's survivor pings [{n, t, pts:[{id, n, la, lo, down}]}]
+        self._ping_arm = self._ping_flash = 0
+        self._ping_refresh = self.pingbtn = None
         self._kp_t = 0  # when the killer last sent a ping
         self.rad = self.kinfo = None
         self.vmic, self.vhear = "off", True  # voice chat: push-to-talk channel (off/team/all), hear others
@@ -691,6 +743,10 @@ class TagApp(App):
             return self.render()
         if m.get("t") == "kpos":
             return self.on_kpos(m)
+        if m.get("t") == "sping":
+            return self.on_sping(m)
+        if m.get("t") == "spos":
+            return self.on_spos(m)
         if m.get("t") == "closed":  # the host left, so the room is gone
             return self.room_closed()
         if m.get("to") != self.me:
@@ -744,6 +800,114 @@ class TagApp(App):
 
     def on_start(self):
         Clock.schedule_once(lambda dt: self.start_gps(), 0.5)  # after the first frame, so the dialog can show
+        Clock.schedule_once(lambda dt: self.check_update(False), 6)  # look for a newer build (on the home screen only)
+
+    # ---------- auto update (GitHub Releases, see updater.py / UPDATER.md) ----------
+    def check_update(self, manual=True, *a):
+        if UPDATE_REPO == "OWNER/REPO":
+            if manual:
+                self.info_popup("Updates", "The update source is not set up yet (UPDATE_REPO in main.py).")
+            return
+        if not manual and self.code:  # never interrupt a room
+            return
+        if getattr(self, "_upd_busy", False):
+            return
+        self._upd_busy = True
+
+        def run():
+            try:
+                import updater
+                rel = updater.latest(UPDATE_REPO)
+                err = None
+            except Exception as e:
+                rel, err = None, "%s: %s" % (type(e).__name__, str(e)[:160])
+                print(traceback.format_exc(), flush=True)
+            Clock.schedule_once(lambda dt: self._update_checked(rel, err, manual))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _update_checked(self, rel, err, manual):
+        self._upd_busy = False
+        if err:
+            return self.info_popup("Updates", "Could not check for updates.\n" + err) if manual else None
+        if not rel or rel["build"] <= BUILD:
+            return self.info_popup("Updates", "You have the newest version (build %d)." % BUILD) if manual else None
+        if self.code and not manual:
+            return
+        self.update_popup(rel)
+
+    def info_popup(self, title, text):
+        box = BoxLayout(orientation="vertical", spacing=dp(10), padding=[dp(6), dp(10), dp(6), dp(6)])
+        pop = popup(title, box, size_hint=(.9, None), height=dp(250))
+        box.add_widget(L(text, 15, MUTED, align="center"))
+        box.add_widget(B("OK", lambda b: pop.dismiss(), kind="secondary"))
+        pop.open()
+
+    def update_popup(self, rel):
+        box = BoxLayout(orientation="vertical", spacing=dp(10), padding=[dp(6), dp(10), dp(6), dp(6)])
+        pop = popup("Update available", box, size_hint=(.92, None), height=dp(380))
+        mb = rel["size"] / 1048576.0
+        notes = rel["notes"][:300]
+        msg = L("Build %d is out (you have build %d)%s.%s" % (rel["build"], BUILD, ", %.0f MB" % mb if mb else "",
+                                                          ("\n\n" + notes) if notes else ""), 15, MUTED, align="center")
+        status = L("", 14, AMBER, align="center")
+        st = {"mode": "update", "cancel": False}
+
+        def on_go(b):
+            if st["mode"] == "page":
+                self._open_page(rel["page"] or rel["url"])
+            else:
+                self.do_update(rel, status, go, later, pop, st)
+        go = B("Update now", on_go, kind="good")
+        later = B("Later", lambda b: pop.dismiss(), kind="secondary")
+        pop.bind(on_dismiss=lambda *x: st.update(cancel=True))
+        for w in (msg, Widget(), status, go, later):
+            box.add_widget(w)
+        pop.open()
+
+    def do_update(self, rel, status, go, later, pop, st):
+        go.disabled = True
+        status.text = "Downloading..."
+        later.text = "Cancel"
+        st["cancel"] = False
+
+        def prog(done, total):
+            if total:
+                Clock.schedule_once(lambda dt: setattr(status, "text", "Downloading... %d%%" % (100 * done // total)))
+
+        def fail(e):
+            st["mode"] = "page"
+            status.text = "Failed: %s" % str(e)[:140]
+            go.text, go.disabled = "Open download page", False
+
+        def say(text, enable=False):
+            def f(dt):
+                status.text = text
+                go.disabled = not enable
+            Clock.schedule_once(f)
+
+        def run():
+            try:
+                import updater
+                path = os.path.join(updater.download_dir(), "tag-update.apk")
+                updater.download(rel["url"], path, prog, lambda: st["cancel"])
+                if updater.install(path) == "permission":
+                    say("Allow installs from TAG in the settings that just opened, then press Update now again.", True)
+                else:
+                    say("Installing... confirm in the system dialog.")
+            except ImportError:  # not on Android
+                Clock.schedule_once(lambda dt: fail("updating only works on the phone"))
+            except Exception as e:
+                print(traceback.format_exc(), flush=True)
+                if not st["cancel"]:
+                    Clock.schedule_once(lambda dt, e=e: fail(e))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _open_page(self, url):
+        try:
+            import updater
+            updater.open_page(url)
+        except Exception:
+            print(traceback.format_exc(), flush=True)
 
     def on_resume(self):  # e.g. back from system settings after enabling location
         self._resumed_at = time.time()
@@ -896,6 +1060,80 @@ class TagApp(App):
                     print(traceback.format_exc(), flush=True)
         self.bg_load(path, loaded)
 
+    # ---------- killer's survivor pings ----------
+    def ping_line(self, h):
+        n, left = len(self.pings), PING_MAX - len(self.pings)
+        if not n:
+            return "Survivor pings: %d left, none used yet" % left
+        last = self.pings[-1]
+        ago = (h - self.S["start"]) / 1000.0 - last["t"]
+        return "Survivor pings: %d left. Last one used at %s (%s ago), %d located" % (
+            left, fmt_t(last["t"]), fmt_t(ago), sum(1 for q in last["pts"] if q.get("la") is not None))
+
+    def update_ping_btn(self, h):
+        b, S = self.pingbtn, self.S
+        if not b or not S:
+            return
+        left = PING_MAX - len(self.pings)
+        if left <= 0:
+            t = "No pings left"
+        elif h < S["rel"]:
+            t = "Ping survivors (%d left) - after release" % left
+        elif ms() - self._ping_arm < 3000:
+            t = "TAP AGAIN to ping all survivors"
+        else:
+            t = "Ping survivors (%d left)" % left
+        if b.text != t:
+            b.text = t
+
+    def use_ping(self, *a):
+        S = self.S
+        me = S and S["players"].get(self.me)
+        if not me or me["role"] != "killer" or S["phase"] != "play":
+            return
+        h = self.hnow()
+        if h < S["rel"] or len(self.pings) >= PING_MAX:
+            return
+        if ms() - self._ping_arm > 3000:  # the first tap only arms it, so a pocket tap can't waste one of the 3
+            self._ping_arm = ms()
+            return self.update_ping_btn(h)
+        self._ping_arm = 0
+        n = len(self.pings) + 1
+        self.pings.append({"n": n, "t": max(0.0, (h - S["start"]) / 1000.0), "pts": []})
+        self.pub("/m", {"t": "sping", "from": self.me, "n": n})
+        self.update_ping_btn(h)
+        self.refresh_pings()
+
+    def refresh_pings(self):
+        cb = self._ping_refresh
+        if cb:
+            try:
+                cb()
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+
+    def on_sping(self, m):
+        """Survivor: the killer pinged everybody, so answer with our position (also when downed)."""
+        S = self.S
+        me = S and S["players"].get(self.me)
+        if not me or me["role"] == "killer" or S["phase"] != "play":
+            return
+        f = self.fresh_fix()
+        self.pub("/m", {"t": "spos", "from": self.me, "to": m.get("from"), "n": m.get("n"), "down": 1 if me["down"] else 0,
+                        "la": round(f[0], 5) if f else None, "lo": round(f[1], 5) if f else None})
+        self._ping_flash = ms() + 8000
+
+    def on_spos(self, m):
+        if m.get("to") != self.me or not self.S:
+            return
+        p = next((x for x in self.pings if x["n"] == m.get("n")), None)
+        if not p:
+            return
+        name = (self.S["players"].get(m["from"]) or {}).get("n", "?")
+        p["pts"] = [q for q in p["pts"] if q["id"] != m["from"]] + [
+            {"id": m["from"], "n": name, "la": m.get("la"), "lo": m.get("lo"), "down": m.get("down", 0)}]
+        self.refresh_pings()
+
     def radar_text(self, h):
         if not self.gps_ok:
             return "Radar off\nlocation not allowed"
@@ -913,6 +1151,7 @@ class TagApp(App):
     def radar_tick(self, h, me):
         S = self.S
         if me["role"] == "killer":
+            self.update_ping_btn(h)
             f = self.fresh_fix()
             if h >= S["rel"] and f and ms() - self._kp_t >= RADAR_EVERY:
                 self._kp_t = ms()
@@ -926,6 +1165,7 @@ class TagApp(App):
                     txt = "Radar: your location was pinged %ds ago" % int((ms() - self._kp_t) / 1000)
                 if self.music_err and h >= S["rel"]:
                     txt += "\nMusic problem: " + self.music_err
+                txt += "\n" + self.ping_line(h)
                 if self.kinfo.text != txt:
                     self.kinfo.text = txt
         elif self.rad and not me["down"]:
@@ -1116,7 +1356,12 @@ class TagApp(App):
             p["role"] = "killer" if i == k else "surv"
         t = ms() + 4000
         self._rs = None
-        S.update(phase="play", last=None, rstats=None, start=t, rel=t + 20000, end=t + 900000)
+        ln, rs = S.get("len", 15), S.get("relsec", 20)
+        end = t + (ln * 60000 if ln > 0 else INF_MS)
+        rel = t + rs * 1000
+        if ln > 0:
+            rel = min(rel, end - 10000)
+        S.update(phase="play", last=None, rstats=None, start=t, rel=rel, end=end)
         self.check()
         self.pub_state()
 
@@ -1143,11 +1388,14 @@ class TagApp(App):
             r.add_widget(w)
         self.net = L("", 12, MUTED, align="center")  # is the phone connected to the game server?
         r.add_widget(self.net)
+        r.add_widget(B("Build %d - check for updates" % BUILD, lambda b: self.check_update(True), kind="secondary",
+                       height=dp(40)))
         r.add_widget(Widget())
 
     def do_host(self, *a):
         self.S = {"phase": "lobby", "players": {}, "lm": False, "lm_at": 0,
-                  "stun": {"until": 0}, "start": 0, "rel": 0, "end": 0, "area": None, "sreq": None}
+                  "stun": {"until": 0}, "start": 0, "rel": 0, "end": 0, "area": None, "sreq": None,
+                  "len": 15, "relsec": 20}
         self.go("".join(random.choices(string.ascii_uppercase, k=5)), True)
 
     def do_join(self, *a):
@@ -1222,7 +1470,7 @@ class TagApp(App):
         r.clear_widgets()
         self.net = L("", 11, MUTED, align="center")  # live connection line (host: "nobody can join" if it drops)
         r.add_widget(self.net)
-        self.timer = self.status = self.rad = self.kinfo = self.zone = None
+        self.timer = self.status = self.rad = self.kinfo = self.zone = self.pingbtn = None
         me = S["players"].get(self.me)
         if self._ph == "play" and S["phase"] != "play":  # round ended: close map/scanner popups
             for w in Window.children[:]:
@@ -1391,6 +1639,19 @@ class TagApp(App):
         col.add_widget(L(("%d m radius, set by the host" % a["r"]) if a else "Not set - no boundary", 14, MUTED))
         if self.host:
             col.add_widget(B("Set play area on map", self.pick_area, kind="secondary"))
+        col.add_widget(cap("Match times"))
+        ln, rs = S.get("len", 15), S.get("relsec", 20)
+        if self.host:
+            col.add_widget(L("Match length", 14, MUTED))
+            sp_len = SafeSpinner(text=len_label(ln), values=[len_label(m) for m in LEN_PRESETS] + ["Custom..."])
+            sp_len.bind(text=lambda i, v: self.pick_time("len", v))
+            col.add_widget(sp_len)
+            col.add_widget(L("Killer is released after", 14, MUTED))
+            sp_rel = SafeSpinner(text=rel_label(rs), values=[rel_label(x) for x in REL_PRESETS] + ["Custom..."])
+            sp_rel.bind(text=lambda i, v: self.pick_time("relsec", v))
+            col.add_widget(sp_rel)
+        else:
+            col.add_widget(L("Match length: %s\nKiller released after: %s" % (len_label(ln), rel_label(rs)), 14, MUTED))
         if self.host:
             n = len(S["players"])
             if n < 2:
@@ -1411,6 +1672,7 @@ class TagApp(App):
         r.add_widget(chip)
         self.zone = L("", 14, AMBER, bold=True, align="center")
         r.add_widget(self.zone)
+        r.add_widget(self.roster(S))
         self.vstat = None
         if self.svc:  # voice chat runs inside the background service
             r.add_widget(self.voice_panel(killer))
@@ -1426,7 +1688,12 @@ class TagApp(App):
                 sc.add_widget(B("Accept stun (5s)", self.accept_stun, height=dp(72)))
                 r.add_widget(sc)
             r.add_widget(Widget())
+            self.pingbtn = B("", self.use_ping, kind="good", height=dp(64))
+            r.add_widget(self.pingbtn)
+            self.update_ping_btn(self.hnow())
             r.add_widget(B("Map", self.open_map, kind="secondary"))
+            if self.host and endless(S):
+                r.add_widget(B("End round", self.host_end, kind="secondary"))
             return
         down = me["down"] and self.tok
         if not me["down"]:
@@ -1467,7 +1734,73 @@ class TagApp(App):
                     r.add_widget(B("Stun the killer", lambda *a: self.send(t="stun_req"), kind="good",
                                    height=dp(64)))
             r.add_widget(B("Map", self.open_map, kind="secondary"))
+            if self.host and endless(S):
+                r.add_widget(B("End round", self.host_end, kind="secondary"))
             r.add_widget(B("I'm caught",lambda *a: self.send(t="down"), height=dp(72)))
+
+    def roster(self, S):
+        """Who is still up and who is down (the killer is not listed: survivors don't learn who it is)."""
+        sv = [(i, p) for i, p in S["players"].items() if p["role"] != "killer"]
+        up = sum(1 for i, p in sv if not p["down"])
+        card = Card(padding=[dp(16), dp(10)], spacing=dp(4))
+        card.add_widget(cap("Survivors: %d alive, %d down" % (up, len(sv) - up)))
+        for i, p in sv:
+            row = BoxLayout(size_hint_y=None, height=dp(26))
+            row.add_widget(L(p["n"] + (" (you)" if i == self.me else ""), 15, fill=True))
+            row.add_widget(L("DOWN" if p["down"] else "ALIVE", 13, RED_T if p["down"] else GREEN, bold=True,
+                             align="right", fill=True, size_hint_x=.4))
+            card.add_widget(row)
+        return card
+
+    def pick_time(self, kind, label):
+        """Host: a match time was chosen in a spinner ('Custom...' opens a number box)."""
+        if label == "Custom...":
+            return self.custom_time(kind)
+        table = {len_label(m): m for m in LEN_PRESETS} if kind == "len" else {rel_label(x): x for x in REL_PRESETS}
+        if label in table:
+            self.set_time(kind, table[label])
+
+    def set_time(self, kind, v):
+        with self.lock:
+            if self.S and self.S["phase"] == "lobby" and self.S.get(kind) != v:
+                self.S[kind] = v
+                self.pub_state()
+
+    def custom_time(self, kind):
+        mins = kind == "len"
+        tbox = field("Minutes (0 = infinite)" if mins else "Seconds (5 to 1800)", input_filter="int",
+                     input_type="number", font_size=sp(30), height=dp(70))
+        box = BoxLayout(orientation="vertical", spacing=dp(10), padding=[dp(6), dp(10), dp(6), dp(6)])
+        pop = popup("Match length" if mins else "Killer release delay", box, size_hint=(.9, None), height=dp(390))
+
+        def save(*a):
+            try:
+                v = int(tbox.ti.text)
+            except ValueError:
+                return
+            self.set_time(kind, max(0, min(v, 600)) if mins else max(5, min(v, 1800)))
+            pop.dismiss()
+        tbox.ti.bind(on_text_validate=save)
+        for w in (L("Type the %s." % ("number of minutes, or 0 for no time limit" if mins else "number of seconds"),
+                    15, MUTED, align="center"), tbox, B("Save", save, kind="good"),
+                  B("Cancel", lambda b: pop.dismiss(), kind="secondary")):
+            box.add_widget(w)
+        pop.bind(on_dismiss=lambda *x: Clock.schedule_once(lambda dt: self.render()))  # resets the spinner text
+        pop.open()
+        Clock.schedule_once(lambda dt: setattr(tbox.ti, "focus", True), .3)
+
+    def host_end(self, *a):
+        """Host: end an infinite match (tap twice)."""
+        if ms() - getattr(self, "_end_arm", 0) > 3000:
+            self._end_arm = ms()
+            for w in a:
+                if hasattr(w, "text"):
+                    w.text = "TAP AGAIN to end the round"
+            return
+        with self.lock:
+            if self.S and self.S["phase"] == "play":
+                self.end_round("survivors", "host ended")
+                self.pub_state()
 
     # ---------- song preview ----------
     # Opening a song file is the slow part, so every selected song is opened in the background as soon as it is
@@ -1755,6 +2088,21 @@ class TagApp(App):
         box.add_widget(B("Back", lambda b: pop.dismiss(), kind="secondary"))
         pop = popup("Map", box, size_hint=(.96, .9))
         st = {"m": None, "f": None}
+        me = (self.S.get("players") or {}).get(self.me)
+        if me and me["role"] == "killer":  # the killer's pings stay on the map for the whole match
+            plab = L(self.ping_line(self.hnow()), 14, AMBER, align="center")
+            box.add_widget(plab, index=len(box.children))
+            lyr = PingLayer()
+            lyr.pings = self.pings
+            mv.add_layer(lyr)
+            lyr.reposition()
+
+            def refresh():
+                plab.text = self.ping_line(self.hnow())
+                lyr.reposition()
+            self._ping_refresh = refresh
+            Clock.schedule_interval(lambda dt: refresh() if self._ping_refresh is refresh else False, 5)
+            pop.bind(on_dismiss=lambda *x: setattr(self, "_ping_refresh", None))
 
         def upd(dt):  # move the "you" marker when a new GPS fix arrives
             f = self.fresh_fix()
@@ -1831,6 +2179,7 @@ class TagApp(App):
             return
         if S["phase"] != "play" or self.me not in S["players"]:
             self.kpos, self._kp_t = None, 0
+            self.pings, self._ping_arm = [], 0
             self._preloaded = False
             return self.audio(None)
         h, me = self.hnow(), S["players"][self.me]
@@ -1842,7 +2191,10 @@ class TagApp(App):
             if h < S["start"]:
                 self.timer.text = "%d" % ceil((S["start"] - h) / 1000)
             else:
-                self.timer.text = "%02d:%02d" % divmod(int(ceil(max(0, S["end"] - h) / 1000)), 60)
+                if endless(S):  # no time limit: count up instead
+                    self.timer.text = "+" + fmt_t((h - S["start"]) / 1000)
+                else:
+                    self.timer.text = "%02d:%02d" % divmod(int(ceil(max(0, S["end"] - h) / 1000)), 60)
         if self.status and h < S["start"]:
             self.set_status("GET READY")
         elif self.status and me["role"] == "killer":
@@ -1858,7 +2210,8 @@ class TagApp(App):
         if self.zone:
             a, f = S.get("area"), self.fresh_fix()
             out = bool(a and f and dist_m(f, (a["la"], a["lo"])) > a["r"])
-            zt = "Outside the play area - head back!" if out else ""
+            zt = "Outside the play area - head back!" if out else (
+                "The killer pinged your location!" if ms() < self._ping_flash else "")
             if self.zone.text != zt:
                 self.zone.text = zt
         self.vol = (QUIET_VOL if S["end"] - h < QUIET_LAST else 1.0) * self.song_vol  # song volume only, not the phone's

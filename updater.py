@@ -1,0 +1,98 @@
+"""updater.py - self-update from the latest GitHub Release of the project.
+
+  latest(repo)            newest release that has an .apk: {"build", "tag", "url", "size", "notes", "page"} or None
+  download(url, dest, cb) streams the APK to dest; cb(done_bytes, total_bytes)
+  install(path)           Android: opens the system installer for that APK (returns "ok" or "permission")
+  open_page(url)          Android: opens a web page / download link in the browser
+
+The build number is the trailing number of the release tag (build-37, v37, 37 ...). The app's own number is BUILD in
+version.py, which the workflow sets to the same number (see UPDATER.md).
+"""
+import os
+import re
+import traceback
+
+
+def parse_build(tag):
+    m = re.search(r"(\d+)\s*$", tag or "")
+    return int(m.group(1)) if m else None
+
+
+def pick_release(data):
+    """From the GitHub 'latest release' JSON: the newest build with an .apk attached, or None."""
+    if not isinstance(data, dict):
+        return None
+    build = parse_build(data.get("tag_name"))
+    apk = next((a for a in data.get("assets", []) if str(a.get("name", "")).lower().endswith(".apk")), None)
+    if build is None or apk is None:
+        return None
+    return {"build": build, "tag": data.get("tag_name"), "url": apk.get("browser_download_url"),
+            "size": apk.get("size") or 0, "notes": (data.get("body") or "").strip(), "page": data.get("html_url")}
+
+
+def latest(repo, timeout=10):
+    import requests
+    r = requests.get("https://api.github.com/repos/%s/releases/latest" % repo, timeout=timeout,
+                     headers={"Accept": "application/vnd.github+json", "User-Agent": "TagGame-updater"})
+    if r.status_code == 404:
+        raise RuntimeError("no release found in %s (is the repository public and does it have a release?)" % repo)
+    r.raise_for_status()
+    return pick_release(r.json())
+
+
+def download(url, dest, cb=None, cancel=None):
+    import requests
+    tmp = dest + ".part"
+    with requests.get(url, stream=True, timeout=20, headers={"User-Agent": "TagGame-updater"}) as r:
+        r.raise_for_status()
+        total, done = int(r.headers.get("content-length") or 0), 0
+        with open(tmp, "wb") as f:
+            for chunk in r.iter_content(64 * 1024):
+                if cancel and cancel():
+                    raise RuntimeError("cancelled")
+                f.write(chunk)
+                done += len(chunk)
+                if cb:
+                    cb(done, total)
+    if total and done != total:
+        raise RuntimeError("download incomplete (%d of %d bytes)" % (done, total))
+    os.replace(tmp, dest)
+    return dest
+
+
+def download_dir():
+    """A folder the system installer can read: the app's folder on shared storage (falls back to its cache)."""
+    from jnius import autoclass
+    act = autoclass("org.kivy.android.PythonActivity").mActivity
+    d = act.getExternalFilesDir(None) or act.getCacheDir()
+    return str(d.getAbsolutePath())
+
+
+def install(path):
+    from jnius import autoclass
+    act = autoclass("org.kivy.android.PythonActivity").mActivity
+    Intent = autoclass("android.content.Intent")
+    Uri = autoclass("android.net.Uri")
+    sdk = autoclass("android.os.Build$VERSION").SDK_INT
+    if sdk >= 26 and not act.getPackageManager().canRequestPackageInstalls():
+        # Android asks once per app: send the person to the "allow installs from this app" switch
+        i = Intent(autoclass("android.provider.Settings").ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                   Uri.parse("package:" + act.getPackageName()))
+        act.startActivity(i)
+        return "permission"
+    StrictMode = autoclass("android.os.StrictMode")
+    StrictMode.setVmPolicy(autoclass("android.os.StrictMode$VmPolicy$Builder")().build())  # allow file:// Uris
+    i = Intent(Intent.ACTION_VIEW)
+    i.setDataAndType(Uri.fromFile(autoclass("java.io.File")(path)), "application/vnd.android.package-archive")
+    i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    act.startActivity(i)
+    return "ok"
+
+
+def open_page(url):
+    from jnius import autoclass
+    act = autoclass("org.kivy.android.PythonActivity").mActivity
+    Intent = autoclass("android.content.Intent")
+    i = Intent(Intent.ACTION_VIEW, autoclass("android.net.Uri").parse(url))
+    i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    act.startActivity(i)

@@ -10,7 +10,8 @@ source.include_exts = py,png,ogg,mp3,wav,m4a,aac,flac,opus,3gp,mid,midi
 requirements = python3==3.11.5,hostpython3==3.11.5,kivy==2.2.1,paho-mqtt==2.1.0,qrcode,pillow,plyer,pyjnius,android,kivy_garden.mapview,requests,urllib3,idna,charset-normalizer,certifi,camera4kivy,gestures4kivy,pyzbar,libzbar
 # QR scanner (Camera4Kivy): needs the "camerax_provider" folder from the Camera4Kivy repo next to main.py
 p4a.hook = camerax_provider/gradle_options.py
-android.permissions = INTERNET,VIBRATE,WAKE_LOCK,CAMERA,ACCESS_FINE_LOCATION,ACCESS_COARSE_LOCATION,POST_NOTIFICATIONS,FOREGROUND_SERVICE,RECORD_AUDIO,MODIFY_AUDIO_SETTINGS
+# REQUEST_INSTALL_PACKAGES: lets the app open the installer for its own updates (updater.py)
+android.permissions = INTERNET,VIBRATE,WAKE_LOCK,CAMERA,ACCESS_FINE_LOCATION,ACCESS_COARSE_LOCATION,POST_NOTIFICATIONS,FOREGROUND_SERVICE,RECORD_AUDIO,MODIFY_AUDIO_SETTINGS,REQUEST_INSTALL_PACKAGES
 # background service: keeps the music + notification timer going with the screen locked (service/main.py)
 services = tagsvc:service/main.py:foreground
 orientation = portrait
