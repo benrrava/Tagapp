@@ -61,6 +61,8 @@ try:  # build number: the GitHub workflow writes version.py (see UPDATER.md); 0 
 except Exception:
     BUILD = 0
 UPDATE_REPO = "benrrava/Tagapp"  # GitHub "owner/repo" whose latest Release holds the APK; leave as is to switch the updater off
+DIE_STEP = 4  # each death plays the die sound this many semitones lower than the one before
+DIE_FLOOR = 24  # ...but never more than this many semitones below the original
 PING_MAX = 3  # killer: survivor location pings per match
 INF_MS = 10 * 365 * 86400 * 1000  # "infinite" match: the end is ten years away
 LEN_PRESETS = [5, 10, 15, 20, 30, 45, 60, 90, 0]  # match length in minutes, 0 = infinite
@@ -612,6 +614,7 @@ class TagApp(App):
         self.fix = None  # latest own GPS fix: (lat, lon, accuracy, local ms)
         self.gps_ok = self._gps_on = False
         self.kpos = None  # latest killer-distance reading (survivors)
+        self._down_seen, self._lm_seen, self._ndeaths, self._dc_init = set(), False, 0, False  # death sound bookkeeping
         self.pings = []  # killer: this match's survivor pings [{n, t, pts:[{id, n, la, lo, down}]}]
         self._ping_arm = self._ping_flash = 0
         self._ping_refresh = self.pingbtn = None
@@ -732,6 +735,10 @@ class TagApp(App):
             if not self.host:  # the host's own state object is authoritative; never replace it
                 self.S = m
             self.sync_service()
+            try:
+                self.death_check()
+            except Exception:  # a sound or flash problem must never take the game down
+                print(traceback.format_exc(), flush=True)
             with self.lock:
                 key = json.dumps(self.S, sort_keys=True)
             if key == self._last:  # nothing changed: don't rebuild the screen under the user's finger
@@ -950,10 +957,11 @@ class TagApp(App):
         except Exception:  # a sound problem must never take the game down
             print(traceback.format_exc(), flush=True)
 
-    def play_sfx(self, name):
-        """Play sfx/<name>.* once. On Android it goes through MediaCodec + AudioTrack (the same proven path as the
-        songs) on its own thread; elsewhere through Kivy's SoundLoader. A missing or unplayable file is ignored,
-        so a sound problem can never break the game."""
+    def play_sfx(self, name, semis=0):
+        """Play sfx/<name>.* once, `semis` semitones lower (Android; on the PC it plays at the original pitch).
+        On Android it goes through MediaCodec + AudioTrack (the same proven path as the songs) on its own thread;
+        elsewhere through Kivy's SoundLoader. A missing or unplayable file is ignored, so a sound problem can
+        never break the game."""
         path = sfx_path(name)
         if not path:
             self.sfx_err = "sfx/%s.* not found in the app" % name
@@ -963,35 +971,34 @@ class TagApp(App):
             import jnius  # noqa: F401  (Android only)
         except ImportError:
             return self._play_sfx_kivy(name, path)
-        threading.Thread(target=self._play_sfx_android, args=(name, path, streamplayer), daemon=True).start()
+        threading.Thread(target=self._play_sfx_android, args=(name, path, streamplayer, semis), daemon=True).start()
 
-    def _play_sfx_android(self, name, path, streamplayer):
-        lock = self.__dict__.setdefault("_sfx_lock", threading.Lock())
-        if not lock.acquire(False):  # the last beep is still sounding: skip this one
-            return
+    def _play_sfx_android(self, name, path, streamplayer, semis=0):
         track = None
         try:
             cache = self.__dict__.setdefault("_sfx_pcm", {})
-            if name not in cache:  # decode the whole (short) file once, then keep the raw audio
-                src = streamplayer.MediaCodecSource(path, loop=False)
-                src.open()
-                parts = []
-                try:
-                    while True:
-                        blk = src.read()
-                        if blk is None:
-                            break
-                        parts.append(blk)
-                    cache[name] = (src.rate, src.ch, b"".join(parts))
-                finally:
-                    src.close()
+            with self.__dict__.setdefault("_sfx_lock", threading.Lock()):
+                if name not in cache:  # decode the whole (short) file once, then keep the raw audio
+                    src = streamplayer.MediaCodecSource(path, loop=False)
+                    src.open()
+                    parts = []
+                    try:
+                        while True:
+                            blk = src.read()
+                            if blk is None:
+                                break
+                            parts.append(blk)
+                        cache[name] = (src.rate, src.ch, b"".join(parts))
+                    finally:
+                        src.close()
             rate, ch, pcm = cache[name]
             if not pcm:
                 raise RuntimeError("decoded 0 bytes from " + os.path.basename(path))
+            rate = int(rate * 2 ** (-min(max(semis, 0), DIE_FLOOR) / 12.0))  # lower sample rate = slower and deeper
             from jnius import autoclass
             AudioTrack = autoclass("android.media.AudioTrack")
             cfg = 4 if ch == 1 else 12  # CHANNEL_OUT_MONO / CHANNEL_OUT_STEREO
-            size = max(AudioTrack.getMinBufferSize(rate, cfg, 2), len(pcm))  # big enough to hold the whole beep
+            size = max(AudioTrack.getMinBufferSize(rate, cfg, 2), len(pcm))  # big enough to hold the whole sound
             track = AudioTrack(3, rate, cfg, 2, size, 1)  # STREAM_MUSIC, 16-bit PCM, MODE_STREAM
             n = track.write(bytearray(pcm), 0, len(pcm))
             if n is None or n <= 0:
@@ -1004,7 +1011,7 @@ class TagApp(App):
             err = traceback.format_exc()
             print(err, flush=True)
             self.sfx_err = err.strip().splitlines()[-1][:120]
-            self._play_sfx_mediaplayer(path)  # second try: plain MediaPlayer
+            self._play_sfx_mediaplayer(path)  # second try: plain MediaPlayer (original pitch)
         finally:
             if track is not None:
                 for fn in ("stop", "release"):
@@ -1012,7 +1019,6 @@ class TagApp(App):
                         getattr(track, fn)()
                     except Exception:
                         pass
-            lock.release()
 
     def _play_sfx_mediaplayer(self, path):
         mp = None
@@ -1737,6 +1743,45 @@ class TagApp(App):
             if self.host and endless(S):
                 r.add_widget(B("End round", self.host_end, kind="secondary"))
             r.add_widget(B("I'm caught",lambda *a: self.send(t="down"), height=dp(72)))
+
+    # ---------- deaths: sound + red flash ----------
+    def death_check(self):
+        """Runs on every state update. A survivor going down plays the die sound (4 semitones lower each time) and
+        flashes every screen red; the death that leaves ONE survivor standing plays lms_death instead."""
+        S = self.S
+        if not S or S["phase"] != "play":
+            if self._dc_init and S and S.get("last") == "killer":  # the last survivor fell: the round just ended
+                self.play_sfx("die", DIE_STEP * self._ndeaths)
+                self.red_flash()
+            self._down_seen, self._lm_seen, self._ndeaths, self._dc_init = set(), False, 0, False
+            return
+        down = {i for i, p in S["players"].items() if p["role"] != "killer" and p["down"]}
+        lm = bool(S.get("lm"))
+        if not self._dc_init:  # first state of this round (or we just joined it): don't replay old deaths
+            self._dc_init, self._down_seen, self._lm_seen = True, down, lm
+            return
+        new, self._down_seen = down - self._down_seen, down
+        lm_new, self._lm_seen = lm and not self._lm_seen, lm
+        if not new:
+            return
+        if lm_new:
+            self.play_sfx("lms_death")
+        else:
+            self.play_sfx("die", DIE_STEP * self._ndeaths)
+        self._ndeaths += len(new)
+        self.red_flash()
+
+    def red_flash(self):
+        """The whole screen turns red, then fades out slowly."""
+        from kivy.animation import Animation
+        w = Widget()
+        with w.canvas:
+            c = Color(.85, .04, .08, .6)
+            Rectangle(pos=(0, 0), size=Window.size)
+        Window.add_widget(w)
+        anim = Animation(a=0, duration=3.0, t="out_quad")
+        anim.bind(on_complete=lambda *x: Window.remove_widget(w))
+        anim.start(c)
 
     def roster(self, S):
         """Who is still up and who is down (the killer is not listed: survivors don't learn who it is)."""
