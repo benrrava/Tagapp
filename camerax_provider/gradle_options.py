@@ -5,8 +5,8 @@ from pythonforandroid.recipe import  info
 from os.path import dirname, join, exists
 
 def before_apk_build(toolchain):
-    _add_tag_file_provider()
     unprocessed_args = toolchain.args.unknown_args
+    _add_tag_file_provider(unprocessed_args)
 
     if '--enable-androidx' not in unprocessed_args:
         unprocessed_args.append('--enable-androidx')
@@ -101,7 +101,7 @@ def after_apk_build(toolchain):
 
 
 
-def _add_tag_file_provider():
+def _add_tag_file_provider(unknown_args):
     """Runs inside the dist folder: declares a FileProvider so the updater can hand the APK to the installer as content://"""
     from os.path import exists, join
     import os
@@ -122,12 +122,17 @@ def _add_tag_file_provider():
                 info("Tag: FileProvider added to manifest template")
             else:
                 info("Tag: WARNING manifest marker not found, FileProvider not added")
-    for d in (join("src", "main", "res", "xml"), join("res", "xml")):
-        if exists(dirname(d)) or d.startswith("src"):
-            os.makedirs(d, exist_ok=True)
-            open(join(d, "tag_file_paths.xml"), "w").write(
-                '<?xml version="1.0" encoding="utf-8"?>\n<paths>\n'
+    # hand the paths file to p4a the official way (--resource src:dest): build.py copies it into res/ on every build
+    import os
+    res_src = os.path.join(os.path.abspath(dirname(__file__)), "tag_res")
+    os.makedirs(os.path.join(res_src, "xml"), exist_ok=True)
+    with open(os.path.join(res_src, "xml", "tag_file_paths.xml"), "w") as f:
+        f.write('<?xml version="1.0" encoding="utf-8"?>\n<paths>\n'
                 '    <external-files-path name="ext_files" path="." />\n'
                 '    <cache-path name="cache" path="." />\n'
                 '    <files-path name="files" path="." />\n</paths>\n')
-            break
+    arg = res_src + ":"
+    if arg not in unknown_args:
+        unknown_args.append("--resource")
+        unknown_args.append(arg)
+        info("Tag: --resource " + arg)
