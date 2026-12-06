@@ -602,7 +602,7 @@ if HAVE_MAP:
             if self.on_pick and p0 and self.collide_point(*t.pos) \
                     and abs(t.x - p0[0]) < dp(8) and abs(t.y - p0[1]) < dp(8):
                 try:
-                    self.on_pick(*self.get_latlon_at(t.x, t.y, self.zoom))
+                    self.on_pick(*self.get_latlon_at(t.x - self.x, t.y - self.y, self.zoom))  # widget-local, not window, coords
                 except Exception:
                     print(traceback.format_exc(), flush=True)
             return r
@@ -3129,14 +3129,36 @@ class TagApp(App):
         lyr.gens, lyr.progress = st["g"], False
         mv.add_layer(lyr)
         info = L("", 14, MUTED, align="center")
+        st["del"] = False  # delete mode: a tap on a generator removes it
 
         def paint(msg=None):
             n = len(st["g"])
-            info.text = msg or (("Tap the map to place generator %d of %d (each spot is %d m wide)." % (
-                n + 1, want, GEN_RADIUS * 2)) if n < want else "All %d placed. Save, or Undo to move one." % want)
+            if st["del"]:
+                info.text = msg or "DELETE MODE: tap a generator to remove it. Tap 'Delete' again to go back to placing."
+            else:
+                info.text = msg or (("Tap the map to place generator %d of %d (each spot is %d m wide)." % (
+                    n + 1, want, GEN_RADIUS * 2)) if n < want else
+                    "All %d placed. Save, or use Delete / Undo to move one." % want)
             lyr.reposition()
 
+        def hit(la, lo):
+            """Index of the generator nearest to the tap, if the tap is close enough on screen, else None."""
+            tx, ty = mv.get_window_xy_from(la, lo, mv.zoom)
+            best, bd = None, dp(40)
+            for i, g in enumerate(st["g"]):
+                gx, gy = mv.get_window_xy_from(g["la"], g["lo"], mv.zoom)
+                d = ((gx - tx) ** 2 + (gy - ty) ** 2) ** .5
+                if d <= bd:
+                    best, bd = i, d
+            return best
+
         def pick(la, lo):
+            if st["del"]:
+                i = hit(la, lo)
+                if i is None:
+                    return paint("No generator there. Tap right on one to delete it.")
+                st["g"].pop(i)
+                return paint("Generator removed. %d left." % len(st["g"]))
             a = S.get("area")
             if len(st["g"]) >= want:
                 return paint("All %d are placed - Undo one to move it." % want)
@@ -3148,6 +3170,11 @@ class TagApp(App):
         def undo(b):
             if st["g"]:
                 st["g"].pop()
+            paint()
+
+        def toggle_del(b):
+            st["del"] = not st["del"]
+            b.text = "Done deleting" if st["del"] else "Delete"
             paint()
 
         def clear(b):
@@ -3162,6 +3189,7 @@ class TagApp(App):
         mv.on_pick = pick
         row = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(8))
         row.add_widget(B("Save", save, kind="good"))
+        row.add_widget(B("Delete", toggle_del, kind="secondary"))
         row.add_widget(B("Undo", undo, kind="secondary"))
         row.add_widget(B("Clear", clear, kind="secondary"))
         row.add_widget(B("Back", lambda b: pop.dismiss(), kind="secondary"))
