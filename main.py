@@ -55,7 +55,7 @@ class _ShowErrors(ExceptionHandler):
 ExceptionManager.add_handler(_ShowErrors())
 
 BROKER, PFX = "broker.hivemq.com", "dbdtag/"
-CLASSES = ["survivor", "stunner", "healer"]
+CLASSES = ["survivor", "stunner", "healer", "tracker"]
 QUIET_LAST, QUIET_VOL = 60000, 0.5  # final minute (ms): song volume drops to 50%
 try:  # build number: the GitHub workflow writes version.py (see UPDATER.md); 0 = a local build
     from version import BUILD
@@ -77,6 +77,11 @@ LMS_REV = 60  # last man standing: the last survivor and the killer see each oth
 LMS_PRESETS = [60, 90, 120, 180, 300]  # seconds
 LMS_REV_PRESETS = [20, 30, 45, 60, 90, 120]  # seconds
 LMS_SHARE_EVERY = 2000  # while the live location is shared, each side sends its position this often (ms)
+STUN_RANGE = 30  # metres: a stun only lands if the killer is this close (the killer's phone measures it, nobody taps)
+DOWN_RANGE = 60  # metres: "I'm caught" is only accepted if the killer is this close (guards against stray presses)
+CHECK_TIMEOUT = 8000  # ms to wait for the killer's phone to answer a distance check
+TRACK_MS = 10000  # tracker: how long the killer shows up live
+TRACK_EVERY = 1000  # while someone tracks, the killer's phone sends its position this often (ms)
 TRACKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tracks")  # put songs here; a file starting with "lastman" plays at last man standing
 AUDIO_EXTS = (".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".3gp", ".mid", ".midi")  # what Android can play
 SFX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sfx")  # short sound effects; radar_beep.<any audio ext> plays on every radar update
@@ -110,6 +115,7 @@ def default_lastman():
 BG, SURF, SURF2 = hx("#0F1114"), hx("#181B20"), hx("#262B34")
 TEXT, MUTED = hx("#ECEEF1"), hx("#98A1AD")
 RED, RED_T, GREEN, AMBER = hx("#D23C41"), hx("#F06C70"), hx("#4FB583"), hx("#E5A23A")
+BLUE = hx("#5AA9E6")
 WHITE = (1, 1, 1, 1)
 Window.clearcolor = BG
 try:  # keep the focused text box visible above the on-screen keyboard
@@ -119,8 +125,9 @@ except Exception:
 
 CLASS_INFO = {"survivor": "No special ability. Stay alive.",
               "stunner": "Once per game: stun the killer for 5 seconds.",
-              "healer": "Once per game: revive a downed survivor."}
-CLASS_COL = {"survivor": MUTED, "stunner": AMBER, "healer": GREEN}
+              "healer": "Once per game: revive a downed survivor.",
+              "tracker": "Once per game: see the killer live for 10 seconds. The dot fades out as time runs out."}
+CLASS_COL = {"survivor": MUTED, "stunner": AMBER, "healer": GREEN, "tracker": BLUE}
 STATUS_COL = {"GET": AMBER, "RELEASE": AMBER, "STUNNED": AMBER, "RUN": AMBER,
               "HUNT": RED_T, "DOWN": RED_T, "SURVIVE": GREEN}
 BAND_COL = {"RIGHT HERE": "FF4D52", "VERY CLOSE": "F06C70", "CLOSE": "EE8A4A", "NEAR": "E5A23A", "MEDIUM": "D6C14A",
@@ -409,26 +416,27 @@ if HAVE_MAP:
 
     class LiveLayer(MapLayer):
         """The other side's live position during the last-survivor reveal: one red dot with a name label."""
-        pt = None  # (lat, lon, label) or None
+        pt = None  # (lat, lon, label[, opacity]) or None
 
         def reposition(self):
             mv = self.parent
             self.canvas.clear()
             if not (mv and self.pt):
                 return
-            la, lo, label = self.pt
+            la, lo, label = self.pt[:3]
+            a = self.pt[3] if len(self.pt) > 3 else 1.0  # the tracker's dot fades out
             x, y = mv.get_window_xy_from(la, lo, mv.zoom)
             with self.canvas:
-                Color(*RED_T)
+                Color(RED_T[0], RED_T[1], RED_T[2], a)
                 Ellipse(pos=(x - dp(10), y - dp(10)), size=(dp(20), dp(20)))
-                Color(1, 1, 1, 1)
+                Color(1, 1, 1, a)
                 Line(circle=(x, y, dp(10)), width=dp(1.6))
                 lab = CoreLabel(text=label, font_size=sp(14), bold=True)
                 lab.refresh()
                 tex = lab.texture
-                Color(0, 0, 0, .75)
+                Color(0, 0, 0, .75 * a)
                 Rectangle(pos=(x + dp(14), y - tex.height / 2 - dp(2)), size=(tex.width + dp(8), tex.height + dp(4)))
-                Color(1, 1, 1, 1)
+                Color(1, 1, 1, a)
                 Rectangle(texture=tex, pos=(x + dp(18), y - tex.height / 2), size=tex.size)
 
     class PickMap(MapView):
@@ -665,6 +673,10 @@ class TagApp(App):
         self._kp_t = 0  # when the killer last sent a ping
         self.lpos = None  # last-survivor reveal: the other side's live position {id, la, lo, at}
         self._lp_t = 0  # when we last sent our own live position
+        self.tpos, self._tp_t = None, 0  # tracker: the killer's live position {la, lo, at}; killer: when we last sent ours
+        self._chk, self._chk_seq = {}, 0  # host only: distance checks waiting for the killer's phone {q: {kind, id, at}}
+        self._arms = {}  # two-tap buttons that are armed: key -> (time, button)
+        self._toast = None  # (text, until ms, colour): a short result message shown under the status
         self.rad = self.kinfo = None
         self.vmic, self.vhear = "off", True  # voice chat: push-to-talk channel (off/team/all), hear others
         self.song_on, self.song_vol, self.voice_gain, self.tap_mode = True, 1.0, 2.5, False  # sound settings (saved)
@@ -800,6 +812,8 @@ class TagApp(App):
             return self.on_kpos(m)
         if m.get("t") == "lpos":
             return self.on_lpos(m)
+        if m.get("t") == "tpos":
+            return self.on_tpos(m)
         if m.get("t") == "sping":
             return self.on_sping(m)
         if m.get("t") == "spos":
@@ -827,6 +841,10 @@ class TagApp(App):
         elif m["t"] == "tok":
             self.tok = m["tok"]
             self.render()
+        elif m["t"] == "chk":
+            self.on_chk(m)
+        elif m["t"] == "sres":
+            self.on_sres(m)
 
     # ---------- radar (GPS) ----------
     def start_gps(self):
@@ -1116,6 +1134,125 @@ class TagApp(App):
             self._lp_t = ms()
             self.pub("/m", {"t": "lpos", "from": self.me, "la": round(f[0], 6), "lo": round(f[1], 6)})
 
+    # ---------- tracker: the killer, live, fading out ----------
+    def trk_left(self, h):
+        """Seconds of this player's own tracking still to run (0 = not tracking)."""
+        S = self.S
+        u = ((S or {}).get("trk") or {}).get(self.me, 0)
+        return int(ceil((u - h) / 1000.0)) if S and S["phase"] == "play" and u > h else 0
+
+    def trk_frac(self, h):
+        """1 when tracking starts, falling to 0 as it runs out: the dot's opacity."""
+        u = (self.S.get("trk") or {}).get(self.me, 0)
+        return max(0.0, min(1.0, (u - h) / float(TRACK_MS)))
+
+    def on_tpos(self, m):
+        if self.S and m.get("from") != self.me and m.get("la") is not None and m.get("lo") is not None \
+                and self.trk_left(self.hnow()):
+            self.tpos = {"la": m["la"], "lo": m["lo"], "at": ms()}
+
+    def trk_tick(self, h, me):
+        """The killer's phone sends its position every second while any tracker is tracking; a tracker forgets the
+        position when its 10 seconds are over."""
+        if me["role"] == "killer":
+            if any(u > h for u in (self.S.get("trk") or {}).values()):
+                f = self.fresh_fix()
+                if f and ms() - self._tp_t >= TRACK_EVERY:
+                    self._tp_t = ms()
+                    self.pub("/m", {"t": "tpos", "from": self.me, "la": round(f[0], 6), "lo": round(f[1], 6)})
+        elif not self.trk_left(h):
+            self.tpos = None
+
+    def tpos_dist(self):
+        f, tp = self.fresh_fix(), self.tpos
+        return dist_m(f, (tp["la"], tp["lo"])) if f and tp else None
+
+    def use_track(self, btn):
+        S = self.S
+        me = S and S["players"].get(self.me)
+        if not me or me["cls"] != "tracker" or me["used"] or me["down"] or S["phase"] != "play":
+            return
+        if self.hnow() < S["rel"]:
+            self._toast = ("Wait until the killer is released.", ms() + 4000, AMBER)
+            return
+        self.arm_tap("track", btn, "TAP AGAIN to track the killer (%d s)" % (TRACK_MS // 1000),
+                     lambda: self.send(t="trk_req"))
+
+    # ---------- stun and "I'm caught": the killer's phone checks the distance, nobody confirms anything ----------
+    def arm_tap(self, key, btn, armed_text, action):
+        """Two-tap guard (like the killer's ping button): the first tap only arms the button for 3 seconds."""
+        a = self._arms.get(key)
+        if a and a[1] is btn and ms() - a[0] < 3000:
+            self._arms.pop(key, None)
+            return action()
+        self._arms[key] = (ms(), btn)
+        normal = btn.text
+        btn.text = armed_text
+
+        def back(dt):
+            a2 = self._arms.get(key)
+            if a2 and a2[1] is btn:  # the second tap never came
+                self._arms.pop(key, None)
+                btn.text = normal
+        Clock.schedule_once(back, 3)
+
+    def my_pos(self):
+        f = self.fresh_fix()
+        return {"la": round(f[0], 6), "lo": round(f[1], 6)} if f else {"la": None, "lo": None}
+
+    def use_stun(self, btn):
+        S = self.S
+        me = S and S["players"].get(self.me)
+        if not me or me["cls"] != "stunner" or me["used"] or me["down"] or S["phase"] != "play":
+            return
+
+        def go():
+            self.send(t="stun_req", **self.my_pos())
+            btn.text = "Checking distance..."
+        self.arm_tap("stun", btn, "TAP AGAIN to stun (killer within %d m)" % STUN_RANGE, go)
+
+    def use_caught(self, btn):
+        S = self.S
+        me = S and S["players"].get(self.me)
+        if not me or me["role"] != "surv" or me["down"] or S["phase"] != "play":
+            return
+
+        def go():
+            self.send(t="down", **self.my_pos())
+            btn.text = "Checking..."
+            self._caught_btn = btn
+            Clock.schedule_once(lambda dt: setattr(btn, "text", "I'm caught"), 10)  # if nothing came back
+        self.arm_tap("caught", btn, "TAP AGAIN: the killer caught me", go)
+
+    def on_chk(self, m):
+        """Killer's phone: a survivor says they stunned / were caught at this position. Measure the distance from here
+        and answer the host. d is None when either phone has no GPS fix."""
+        f = self.fresh_fix()
+        d = None
+        if f and m.get("la") is not None and m.get("lo") is not None:
+            d = int(round(dist_m(f, (m["la"], m["lo"]))))
+        self.send(t="chk_res", q=m.get("q"), d=d)
+
+    def on_sres(self, m):
+        """The result of a stun / caught check, for the player who asked."""
+        k, ok, d = m.get("k"), m.get("ok"), m.get("d")
+        if k == "stun":
+            if ok:
+                self._toast = ("STUN HIT! The killer is stunned.", ms() + 6000, GREEN)
+            elif d is not None:
+                self._toast = ("Stun missed: the killer is %d m away, it needs %d m or less. You still have it." % (
+                    d, STUN_RANGE), ms() + 7000, AMBER)
+            else:
+                self._toast = ("Stun cancelled: the killer's phone didn't answer. You still have it.",
+                               ms() + 7000, AMBER)
+        else:
+            if not ok:
+                self._toast = ("Not caught: the killer is %d m away, it needs %d m or less. Press again if you "
+                               "really were caught." % (d, DOWN_RANGE), ms() + 8000, AMBER)
+                b = getattr(self, "_caught_btn", None)
+                if b is not None:
+                    b.text = "I'm caught"
+
     def lms_dist(self):
         """Metres to the other side's live position, or None if either position is unknown."""
         f, lp = self.fresh_fix(), self.lpos
@@ -1316,6 +1453,12 @@ class TagApp(App):
                 return "KILLER: locating...\nlive location, %ds left" % left
             return "KILLER: %s\n%d m away - LIVE, %ds left\nthe killer sees you too: keep moving!" % (
                 band_name(d), round(d), left)
+        tl = self.trk_left(h)
+        if tl:  # tracker: the killer's position, live, for a few seconds
+            d = self.tpos_dist()
+            if d is None:
+                return "KILLER: locating...\ntracking, %ds left" % tl
+            return "KILLER: %s\n%d m away - TRACKING, fading out in %ds" % (band_name(d), round(d), tl)
         k = self.kpos
         if not k:
             return "Scanning..."
@@ -1328,6 +1471,7 @@ class TagApp(App):
     def radar_tick(self, h, me):
         S = self.S
         self.lms_tick(h, me)
+        self.trk_tick(h, me)
         if me["role"] == "killer":
             self.update_ping_btn(h)
             f = self.fresh_fix()
@@ -1379,20 +1523,8 @@ class TagApp(App):
         elif t == "trk" and S["phase"] == "lobby":
             p["lm"] = m["lm"]
         elif S["phase"] == "play":
-            if t == "down" and p["role"] == "surv" and not p["down"]:
-                p["down"] = 1
-                c = self.rs_add(i, "downs", fell=self.rs_now())
-                if c is not None:
-                    c.setdefault("first", c["fell"])
-                self.rs_event("%s was downed" % p["n"])
-                if (S.get("sreq") or {}).get("by") == i:  # a downed stunner can't stun
-                    S["sreq"] = None
-                while True:  # unique 4-digit code among downed players
-                    tk = "".join(random.choices(string.digits, k=4))
-                    if tk not in self.toks.values():
-                        break
-                self.toks[i] = tk
-                self.pub("/m", {"t": "tok", "to": i, "tok": self.toks[i]})
+            if t == "down" and p["role"] == "surv" and not p["down"]:  # the killer's phone checks the distance first
+                self.request_check("down", i, m)
             elif t == "down" and p["down"] and i in self.toks:
                 self.pub("/m", {"t": "tok", "to": i, "tok": self.toks[i]})
             elif t == "revive":
@@ -1404,22 +1536,95 @@ class TagApp(App):
                     self.rs_add(i, "saves")
                     self.rs_add(tid, "revived", fell=None)
                     self.rs_event("%s revived %s" % (p["n"], pl[tid]["n"]))
-            elif t == "stun_req":  # a stunner asks to stun; nothing happens until the killer accepts
+            elif t == "stun_req":  # a stunner stuns: the killer's phone checks that the killer really is close
                 if (p["role"] == "surv" and p["cls"] == "stunner" and not p["used"] and not p["down"]
                         and not S.get("sreq")):
-                    S["sreq"] = {"by": i, "n": p["n"]}
-            elif t == "stun_ok":  # the killer accepts the stun on their own screen
-                req = S.get("sreq")
-                if p["role"] == "killer" and req:
-                    b = pl.get(req["by"])
-                    if b and not b["used"] and not b["down"]:
-                        b["used"] = 1
-                        S["stun"]["until"] = ms() + 5000
-                        self.rs_add(req["by"], "stuns")
-                        self.rs_event("%s stunned the killer" % b["n"])
-                    S["sreq"] = None
+                    S["sreq"] = {"by": i, "n": p["n"]}  # "checking the distance", shown to the stunner
+                    self.request_check("stun", i, m)
+            elif t == "trk_req":  # a tracker starts tracking: the killer shows up live for TRACK_MS
+                if (p["role"] == "surv" and p["cls"] == "tracker" and not p["used"] and not p["down"]
+                        and ms() >= S["rel"]):
+                    p["used"] = 1
+                    S.setdefault("trk", {})[i] = ms() + TRACK_MS
+                    self.rs_event("%s tracked the killer" % p["n"])
+            elif t == "chk_res":  # the killer's phone measured a distance
+                c = self._chk.pop(m.get("q"), None)
+                if c and p["role"] == "killer":
+                    self.apply_check(c, m.get("d"))
             self.check()
         self.pub_state()
+
+    def do_down(self, i):
+        S = self.S
+        p = S["players"].get(i)
+        if not p or p["role"] != "surv" or p["down"]:
+            return
+        p["down"] = 1
+        c = self.rs_add(i, "downs", fell=self.rs_now())
+        if c is not None:
+            c.setdefault("first", c["fell"])
+        self.rs_event("%s was downed" % p["n"])
+        if (S.get("sreq") or {}).get("by") == i:  # a downed stunner can't stun
+            S["sreq"] = None
+        while True:  # unique 4-digit code among downed players
+            tk = "".join(random.choices(string.digits, k=4))
+            if tk not in self.toks.values():
+                break
+        self.toks[i] = tk
+        self.pub("/m", {"t": "tok", "to": i, "tok": self.toks[i]})
+
+    def request_check(self, kind, i, m):
+        """Ask the killer's phone how far this player is from the killer. m carries the player's own position."""
+        S = self.S
+        if any(c["kind"] == kind and c["id"] == i for c in self._chk.values()):
+            return  # already waiting for that answer
+        kid = next((k for k, v in S["players"].items() if v["role"] == "killer"), None)
+        if kid is None:
+            if kind == "down":
+                self.do_down(i)
+            else:
+                S["sreq"] = None
+            return
+        self._chk_seq += 1
+        self._chk[self._chk_seq] = {"kind": kind, "id": i, "at": ms()}
+        self.pub("/m", {"t": "chk", "to": kid, "q": self._chk_seq, "la": m.get("la"), "lo": m.get("lo")})
+
+    def apply_check(self, c, d):
+        """d = metres between the killer and the player, or None if either phone had no GPS fix (then the game can't
+        tell, so it takes the player's word, as it always did)."""
+        S = self.S
+        i, kind = c["id"], c["kind"]
+        p = S["players"].get(i)
+        if kind == "stun":
+            S["sreq"] = None
+        if not p:
+            return
+        if d is not None and d > (DOWN_RANGE if kind == "down" else STUN_RANGE):
+            return self.pub("/m", {"t": "sres", "to": i, "k": kind, "ok": 0, "d": d})
+        if kind == "down":
+            return self.do_down(i)
+        if p["cls"] == "stunner" and not p["used"] and not p["down"]:
+            p["used"] = 1
+            S["stun"] = {"until": ms() + 5000, "by": p["n"]}
+            self.rs_add(i, "stuns")
+            self.rs_event("%s stunned the killer" % p["n"])
+            self.pub("/m", {"t": "sres", "to": i, "k": "stun", "ok": 1, "d": d})
+
+    def expire_checks(self):
+        """The killer's phone never answered. A 'caught' goes through anyway (it only hurts the one who pressed it);
+        a stun is cancelled, so nobody can stun from afar. True if anything changed."""
+        S, now, changed = self.S, ms(), False
+        for q, c in list(self._chk.items()):
+            if now - c["at"] < CHECK_TIMEOUT:
+                continue
+            del self._chk[q]
+            changed = True
+            if c["kind"] == "down":
+                self.do_down(c["id"])
+            else:
+                S["sreq"] = None
+                self.pub("/m", {"t": "sres", "to": c["id"], "k": "stun", "ok": 0, "d": None})
+        return changed
 
     def check(self):
         S = self.S
@@ -1500,8 +1705,9 @@ class TagApp(App):
             print(traceback.format_exc(), flush=True)
             S["rstats"] = None
         self._rs = None
-        S.update(phase="lobby", last=win, lm=False, lm_at=0, lm_cut=0, sreq=None, stun={"until": 0}, start=0, rel=0,
-                 end=0)
+        self._chk.clear()
+        S.update(phase="lobby", last=win, lm=False, lm_at=0, lm_cut=0, sreq=None, stun={"until": 0}, trk={}, start=0,
+                 rel=0, end=0)
         self.toks.clear()
         for p in S["players"].values():
             p.update(role="surv", down=0, used=0)
@@ -1513,6 +1719,8 @@ class TagApp(App):
         self.toks.pop(i, None)
         if (S.get("sreq") or {}).get("by") == i:
             S["sreq"] = None
+        for q in [q for q, c in self._chk.items() if c["id"] == i]:
+            del self._chk[q]
         if p and S["phase"] == "play":
             if p["role"] == "killer":
                 self.end_round("survivors", "left")
@@ -1533,6 +1741,9 @@ class TagApp(App):
                     if S and S["phase"] == "play" and ms() > S["end"]:
                         self.end_round("survivors", "time")
                         self.pub_state()
+                    elif S and S["phase"] == "play" and self._chk and self.expire_checks():
+                        self.check()
+                        self.pub_state()
             except Exception:
                 print(traceback.format_exc(), flush=True)
 
@@ -1551,7 +1762,8 @@ class TagApp(App):
         rel = t + rs * 1000
         if ln > 0:
             rel = min(rel, end - 10000)
-        S.update(phase="play", last=None, rstats=None, start=t, rel=rel, end=end)
+        self._chk.clear()
+        S.update(phase="play", last=None, rstats=None, start=t, rel=rel, end=end, trk={})
         self.check()
         self.pub_state()
 
@@ -1585,7 +1797,7 @@ class TagApp(App):
     def do_host(self, *a):
         self.S = {"phase": "lobby", "players": {}, "lm": False, "lm_at": 0,
                   "stun": {"until": 0}, "start": 0, "rel": 0, "end": 0, "area": None, "sreq": None,
-                  "len": 15, "relsec": 20, "lmsec": LMS_SEC, "lmrev": LMS_REV, "lm_cut": 0}
+                  "len": 15, "relsec": 20, "lmsec": LMS_SEC, "lmrev": LMS_REV, "lm_cut": 0, "trk": {}}
         self.go("".join(random.choices(string.ascii_uppercase, k=5)), True)
 
     def do_join(self, *a):
@@ -1882,12 +2094,6 @@ class TagApp(App):
         if killer:
             self.kinfo = L("", 14, MUTED, align="center")
             r.add_widget(self.kinfo)
-            req = S.get("sreq")
-            if req:  # a stunner used their ability: the killer confirms it here
-                sc = Card(color=hx("#3A2B12"))
-                sc.add_widget(L("%s used STUN on you!" % req["n"], 18, AMBER, bold=True, align="center"))
-                sc.add_widget(B("Accept stun (5s)", self.accept_stun, height=dp(72)))
-                r.add_widget(sc)
             r.add_widget(Widget())
             self.pingbtn = B("", self.use_ping, kind="good", height=dp(64))
             r.add_widget(self.pingbtn)
@@ -1930,14 +2136,16 @@ class TagApp(App):
                 r.add_widget(B("Revive: type code", self.type_code, kind="secondary"))
             if me["cls"] == "stunner" and not used and not me["down"]:
                 if (S.get("sreq") or {}).get("by") == self.me:
-                    r.add_widget(L("Stun sent - waiting for the killer to accept...", 14, AMBER, align="center"))
+                    r.add_widget(L("Checking the distance to the killer...", 14, AMBER, align="center"))
                 else:
-                    r.add_widget(B("Stun the killer", lambda *a: self.send(t="stun_req"), kind="good",
-                                   height=dp(64)))
+                    r.add_widget(B("Stun the killer", self.use_stun, kind="good", height=dp(64)))
+            if me["cls"] == "tracker" and not used and not me["down"]:
+                r.add_widget(B("Track the killer (%d s)" % (TRACK_MS // 1000), self.use_track, kind="good",
+                               height=dp(64)))
             r.add_widget(B("Map", self.open_map, kind="secondary"))
             if self.host and endless(S):
                 r.add_widget(B("End round", self.host_end, kind="secondary"))
-            r.add_widget(B("I'm caught",lambda *a: self.send(t="down"), height=dp(72)))
+            r.add_widget(B("I'm caught", self.use_caught, height=dp(72)))
 
     # ---------- deaths: sound + red flash ----------
     def death_check(self):
@@ -2211,9 +2419,6 @@ class TagApp(App):
             self.status.color = STATUS_COL.get(text.split()[0], TEXT)
 
     # ---------- actions ----------
-    def accept_stun(self, *a):
-        self.send(t="stun_ok")
-
     def revive(self, payload):
         tok = payload.strip().split("-")[-1]  # QR is "id-1234", typed is "1234"
         if len(tok) == 4 and tok.isdigit():
@@ -2358,14 +2563,16 @@ class TagApp(App):
                     mv.remove_marker(st["m"])
                 st["m"] = MapMarker(lat=f[0], lon=f[1])
                 mv.add_marker(st["m"])
-            lp, S = self.lpos, self.S
-            if lp and S and self.lms_left(self.hnow()):
+            lp, S, h = self.lpos, self.S, self.hnow()
+            if lp and S and self.lms_left(h):
                 other = (S["players"].get(lp["id"]) or {})
                 live.pt = (lp["la"], lp["lo"], "KILLER" if other.get("role") == "killer" else other.get("n", "Survivor"))
+            elif self.tpos and S and self.trk_left(h):  # tracker: the killer, fading out
+                live.pt = (self.tpos["la"], self.tpos["lo"], "KILLER", max(.12, self.trk_frac(h)))
             else:
                 live.pt = None
             live.reposition()
-        ev = Clock.schedule_interval(upd, 1)
+        ev = Clock.schedule_interval(upd, .5)
         pop.bind(on_dismiss=lambda *x: ev.cancel())
         upd(0)
         pop.open()
@@ -2433,6 +2640,7 @@ class TagApp(App):
         if S["phase"] != "play" or self.me not in S["players"]:
             self.kpos, self._kp_t = None, 0
             self.lpos, self._lp_t = None, 0
+            self.tpos, self._tp_t = None, 0
             self.pings, self._ping_arm = [], 0
             self._preloaded = False
             return self.audio(None)
@@ -2464,14 +2672,21 @@ class TagApp(App):
         if self.zone:
             a, f = S.get("area"), self.fresh_fix()
             out = bool(a and f and dist_m(f, (a["la"], a["lo"])) > a["r"])
-            if out:
+            tz, zc = self._toast, AMBER
+            if tz and ms() < tz[1]:
+                zt, zc = tz[0], tz[2]
+            elif out:
                 zt = "Outside the play area - head back!"
+            elif me["role"] == "killer" and h < S["stun"]["until"]:
+                zt = "Stunned by %s!" % (S["stun"].get("by") or "a survivor")
             elif self.lms_live(h, me):
                 zt = "The killer sees you live - keep moving!" if me["role"] != "killer" else "The last survivor is visible live!"
             else:
                 zt = "The killer pinged your location!" if ms() < self._ping_flash else ""
             if self.zone.text != zt:
                 self.zone.text = zt
+            if tuple(self.zone.color) != tuple(zc):
+                self.zone.color = zc
         self.vol = (QUIET_VOL if S["end"] - h < QUIET_LAST else 1.0) * self.song_vol  # song volume only, not the phone's
         cs = self.snd.get(self.cur) if self.cur else None
         if cs and cs.volume != self.vol:
