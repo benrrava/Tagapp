@@ -122,9 +122,17 @@ jobs:
           cd "${{ steps.proj.outputs.dir }}"
           gh release delete build-log --yes --cleanup-tag 2>/dev/null || true   # temporary failure-log release
           gh release delete latest --yes --cleanup-tag 2>/dev/null || true   # the old single "latest" release
+          # signing fingerprint: an update only installs over the old app if this is the SAME in both builds
+          APKSIGNER=$(find ~/.buildozer "$ANDROID_HOME" -name apksigner -type f 2>/dev/null | head -1)
+          SIG=$("$APKSIGNER" verify --print-certs bin/*.apk 2>/dev/null | grep -m1 "SHA-256" | sed 's/.*: //' || true)
+          [ -n "$SIG" ] || SIG="(could not read)"
+          if [ -n "${{ secrets.DEBUG_KEYSTORE_B64 }}" ]; then KEY="shared key"; else KEY="RANDOM key (secret DEBUG_KEYSTORE_B64 missing)"; fi
           gh release create "build-${{ github.run_number }}" bin/*.apk \
             --title "Build ${{ github.run_number }}" \
-            --notes "Built from commit ${GITHUB_SHA::7}. Open this page on your phone and tap the .apk to download."
+            --notes "Built from commit ${GITHUB_SHA::7}. Open this page on your phone and tap the .apk to download.
+
+          Signing: $KEY
+          Signing SHA-256: $SIG"
           # keep only the 3 newest builds
           gh release list --limit 100 --json tagName --jq '.[3:][].tagName' | while read -r t; do
             gh release delete "$t" --yes --cleanup-tag || true
