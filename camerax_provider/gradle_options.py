@@ -5,6 +5,7 @@ from pythonforandroid.recipe import  info
 from os.path import dirname, join, exists
 
 def before_apk_build(toolchain):
+    _add_tag_file_provider()
     unprocessed_args = toolchain.args.unknown_args
 
     if '--enable-androidx' not in unprocessed_args:
@@ -97,3 +98,36 @@ def after_apk_build(toolchain):
             info('TAG: added foregroundServiceType=microphone|mediaPlayback to ServiceTagsvc in ' + path)
         else:
             info('TAG: WARNING could not find ServiceTagsvc in ' + path)
+
+
+
+def _add_tag_file_provider():
+    """Runs inside the dist folder: declares a FileProvider so the updater can hand the APK to the installer as content://"""
+    from os.path import exists, join
+    import os
+    tmpl = join("templates", "AndroidManifest.tmpl.xml")
+    if exists(tmpl):
+        x = open(tmpl).read()
+        if "tagfileprovider" not in x:
+            provider = ('\n        <provider android:name="androidx.core.content.FileProvider"\n'
+                        '                  android:authorities="{{ args.package }}.tagfileprovider"\n'
+                        '                  android:exported="false"\n'
+                        '                  android:grantUriPermissions="true">\n'
+                        '            <meta-data android:name="android.support.FILE_PROVIDER_PATHS"\n'
+                        '                       android:resource="@xml/tag_file_paths"/>\n'
+                        '        </provider>\n')
+            marker = '<activity android:name="{{args.android_entrypoint}}"'
+            if marker in x:
+                open(tmpl, "w").write(x.replace(marker, provider + "        " + marker, 1))
+                info("Tag: FileProvider added to manifest template")
+            else:
+                info("Tag: WARNING manifest marker not found, FileProvider not added")
+    for d in (join("src", "main", "res", "xml"), join("res", "xml")):
+        if exists(dirname(d)) or d.startswith("src"):
+            os.makedirs(d, exist_ok=True)
+            open(join(d, "tag_file_paths.xml"), "w").write(
+                '<?xml version="1.0" encoding="utf-8"?>\n<paths>\n'
+                '    <external-files-path name="ext_files" path="." />\n'
+                '    <cache-path name="cache" path="." />\n'
+                '    <files-path name="files" path="." />\n</paths>\n')
+            break
