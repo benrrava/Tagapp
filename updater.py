@@ -1,7 +1,10 @@
 """updater.py - self-update from the latest GitHub Release of the project.
 
   latest(repo)            newest release that has an .apk: {"build", "tag", "url", "size", "notes", "page"} or None
-  download(url, dest, cb) streams the APK to dest; cb(done_bytes, total_bytes)
+  download(url, dest, cb) streams the APK to dest; cb(done_bytes, total_bytes). With meta={"build": N} it also writes
+                          dest + ".json", which is how pending() later knows what the file is
+  pending(dest, build)    a finished download that is newer than `build` and not installed yet: {"build", "path", "size"} or None
+  clear(dest)             delete a downloaded APK and its note
   can_install()           Android: is the "install unknown apps" switch on for this app?
   ask_permission()        Android: opens that switch's settings screen
   install(path)           Android: opens the system installer for that APK (returns "ok" or "permission")
@@ -10,6 +13,7 @@
 The build number is the trailing number of the release tag (build-37, v37, 37 ...). The app's own number is BUILD in
 version.py, which the workflow sets to the same number (see UPDATER.md).
 """
+import json
 import os
 import re
 import traceback
@@ -42,7 +46,7 @@ def latest(repo, timeout=10):
     return pick_release(r.json())
 
 
-def download(url, dest, cb=None, cancel=None):
+def download(url, dest, cb=None, cancel=None, meta=None):
     import requests
     tmp = dest + ".part"
     with requests.get(url, stream=True, timeout=20, headers={"User-Agent": "TagGame-updater"}) as r:
@@ -59,7 +63,50 @@ def download(url, dest, cb=None, cancel=None):
     if total and done != total:
         raise RuntimeError("download incomplete (%d of %d bytes)" % (done, total))
     os.replace(tmp, dest)
+    if meta is not None:  # remember what this file is, so a later launch can offer to install it without downloading again
+        try:
+            with open(dest + ".json", "w") as f:
+                json.dump({"build": int(meta["build"]), "size": done}, f)
+        except Exception:
+            print(traceback.format_exc(), flush=True)
     return dest
+
+
+def clear(dest):
+    for p in (dest, dest + ".json", dest + ".part"):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def _readable(path):
+    """Does Android see a valid app in this file? (True if we can't tell.)"""
+    try:
+        from jnius import autoclass
+        act = autoclass("org.kivy.android.PythonActivity").mActivity
+        return act.getPackageManager().getPackageArchiveInfo(path, 0) is not None
+    except Exception:
+        return True
+
+
+def pending(dest, current_build):
+    """A completely downloaded APK that is newer than the running build, i.e. downloaded but not installed yet.
+    A leftover of a build that is already installed is deleted."""
+    try:
+        with open(dest + ".json") as f:
+            m = json.load(f)
+        build, size = int(m["build"]), int(m["size"])
+    except Exception:
+        return None
+    if not os.path.isfile(dest) or os.path.getsize(dest) != size:
+        return None  # missing, or not the file the note describes
+    if build <= current_build:
+        clear(dest)  # installed already
+        return None
+    if not _readable(dest):
+        return None
+    return {"build": build, "path": dest, "size": size}
 
 
 def download_dir():

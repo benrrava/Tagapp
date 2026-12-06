@@ -61,6 +61,7 @@ try:  # build number: the GitHub workflow writes version.py (see UPDATER.md); 0 
     from version import BUILD
 except Exception:
     BUILD = 0
+UPDATE_APK = "tag-update.apk"  # where a downloaded update is kept until it is installed
 UPDATE_REPO = "benrrava/Tagapp"  # GitHub "owner/repo" whose latest Release holds the APK; leave as is to switch the updater off
 DIE_STEP = 4  # each death plays the die sound this many semitones lower than the one before
 DIE_FLOOR = 24  # ...but never more than this many semitones below the original
@@ -679,6 +680,8 @@ class TagApp(App):
         self._join_ext = False  # the join timeout was already extended once (still connecting / app was paused)
         self._entered = False  # subscribed to the room topics (the join message can be sent)
         self._resumed_at = 0  # when the app last came back from a pause (permission dialogs pause it)
+        self._paused = False  # the app is in the background (Android blocks opening the installer from there)
+        self._upd_resume = None  # an install waiting for the app to come back to the foreground
         self.net = None  # "server: connected" label on the home screen
         self.zone = None  # "outside the play area" warning label
         self.vol = 1.0  # current song volume (0-1), lowered in the last minute
@@ -879,14 +882,28 @@ class TagApp(App):
             Clock.schedule_once(lambda dt: self._update_checked(rel, err, manual))
         threading.Thread(target=run, daemon=True).start()
 
+    def pending_update(self):
+        """A finished download that is newer than this build but not installed yet: {"build", "path", "size"} or None."""
+        try:
+            import updater
+            return updater.pending(os.path.join(updater.download_dir(), UPDATE_APK), BUILD)
+        except Exception:  # not on Android
+            return None
+
     def _update_checked(self, rel, err, manual):
         self._upd_busy = False
+        if self.code and not manual:  # never interrupt a room
+            return
+        pend = self.pending_update()
+        if pend and (err or not rel or rel["build"] <= pend["build"]):
+            # the newest build is already on the phone (or we are offline): just install it
+            rel = rel if rel and rel["build"] == pend["build"] else {
+                "build": pend["build"], "size": pend["size"], "notes": "", "page": None, "url": None}
+            return self.update_popup(rel, pend["path"])
         if err:
             return self.info_popup("Updates", "Could not check for updates.\n" + err) if manual else None
         if not rel or rel["build"] <= BUILD:
             return self.info_popup("Updates", "You have the newest version (build %d)." % BUILD) if manual else None
-        if self.code and not manual:
-            return
         self.update_popup(rel)
 
     def info_popup(self, title, text):
@@ -896,22 +913,31 @@ class TagApp(App):
         box.add_widget(B("OK", lambda b: pop.dismiss(), kind="secondary"))
         pop.open()
 
-    def update_popup(self, rel):
+    def update_popup(self, rel, path=None):
+        """path = an APK of this build that is already downloaded: offer to install it instead of downloading again."""
         box = BoxLayout(orientation="vertical", spacing=dp(10), padding=[dp(6), dp(10), dp(6), dp(6)])
-        pop = popup("Update available", box, size_hint=(.92, None), height=dp(420))
+        pop = popup("Update ready to install" if path else "Update available", box, size_hint=(.92, None),
+                    height=dp(420))
         mb = rel["size"] / 1048576.0
-        notes = rel["notes"][:300]
-        msg = L("Build %d is out (you have build %d)%s.%s" % (rel["build"], BUILD, ", %.0f MB" % mb if mb else "",
-                                                          ("\n\n" + notes) if notes else ""), 15, MUTED, align="center")
+        notes = (rel.get("notes") or "")[:300]
+        if path:
+            msg = L("Build %d is already downloaded (you have build %d)%s, but it is not installed yet.%s" % (
+                rel["build"], BUILD, ", %.0f MB" % mb if mb else "", ("\n\n" + notes) if notes else ""),
+                15, MUTED, align="center")
+        else:
+            msg = L("Build %d is out (you have build %d)%s.%s" % (rel["build"], BUILD, ", %.0f MB" % mb if mb else "",
+                                                              ("\n\n" + notes) if notes else ""), 15, MUTED, align="center")
         status = L("", 14, AMBER, align="center")
-        st = {"mode": "update", "cancel": False}
+        st = {"mode": "install" if path else "update", "cancel": False, "path": path}
 
         def on_go(b):
             if st["mode"] == "page":
-                self._open_page(rel["page"] or rel["url"])
+                self._open_page(rel.get("page") or rel.get("url"))
+            elif st["mode"] == "install":
+                self.install_apk(st["path"], status, go, st)
             else:
                 self.do_update(rel, status, go, later, pop, st)
-        go = B("Update now", on_go, kind="good")
+        go = B("Install now" if path else "Update now", on_go, kind="good")
         later = B("Later", lambda b: pop.dismiss(), kind="secondary")
         pop.bind(on_dismiss=lambda *x: st.update(cancel=True))
         for w in (msg, status, go, later):
@@ -928,7 +954,8 @@ class TagApp(App):
         try:
             import updater
             if not updater.can_install():
-                status.text = "Allow installs from TAG in the settings that just opened, then come back and press Update now."
+                status.text = "Allow installs from TAG in the settings that just opened, then come back and press %s." % (
+                    "Install now" if path else "Update now")
                 updater.ask_permission()
         except ImportError:  # not on Android
             pass
@@ -959,21 +986,17 @@ class TagApp(App):
             status.text = "Failed: %s" % str(e)[:140]
             go.text, go.disabled = "Open download page", False
 
-        def say(text, enable=False):
-            def f(dt):
-                status.text = text
-                go.disabled = not enable
-            Clock.schedule_once(f)
-
         def run():
             try:
                 import updater
-                path = os.path.join(updater.download_dir(), "tag-update.apk")
-                updater.download(rel["url"], path, prog, lambda: st["cancel"])
-                if updater.install(path) == "permission":
-                    say("Allow installs from TAG in the settings that just opened, then press Update now again.", True)
-                else:
-                    say("Installing... confirm in the system dialog.\n" + updater.diagnose(path))
+                path = os.path.join(updater.download_dir(), UPDATE_APK)
+                updater.download(rel["url"], path, prog, lambda: st["cancel"], meta={"build": rel["build"]})
+                st["path"] = path
+
+                def done(dt):
+                    later.text = "Later"
+                    self.install_apk(path, status, go, st)
+                Clock.schedule_once(done)  # the installer is opened from the main thread, not from this one
             except ImportError:  # not on Android
                 Clock.schedule_once(lambda dt: fail("updating only works on the phone"))
             except Exception as e:
@@ -982,6 +1005,30 @@ class TagApp(App):
                     Clock.schedule_once(lambda dt, e=e: fail(e))
         threading.Thread(target=run, daemon=True).start()
 
+    def install_apk(self, path, status, go, st):
+        """Open the system installer for a downloaded APK. Android refuses to open it from a backgrounded app (it just
+        never appears), so if TAG is in the background the installer waits and opens as soon as TAG is back."""
+        if self._paused:
+            self._upd_resume = lambda: self.install_apk(path, status, go, st)
+            status.text = "Download finished. The installer opens as soon as you come back to TAG."
+            go.disabled = True
+            return
+        st["mode"], go.text, go.disabled = "install", "Install now", False  # stays pressable: a second try if no dialog showed
+        try:
+            import updater
+            res = updater.install(path)
+        except Exception as e:
+            print(traceback.format_exc(), flush=True)
+            st["mode"] = "page"
+            status.text = "Failed: %s" % str(e)[:140]
+            go.text = "Open download page"
+            return
+        if res == "permission":
+            status.text = "Allow installs from TAG in the settings that just opened, then press Install now."
+        else:
+            status.text = ("Installing... confirm in the system dialog. "
+                           "If nothing appeared, press Install now again.\n" + updater.diagnose(path))
+
     def _open_page(self, url):
         try:
             import updater
@@ -989,9 +1036,17 @@ class TagApp(App):
         except Exception:
             print(traceback.format_exc(), flush=True)
 
+    def on_pause(self):
+        self._paused = True
+        return True
+
     def on_resume(self):  # e.g. back from system settings after enabling location
+        self._paused = False
         self._resumed_at = time.time()
         self.start_gps()
+        cb, self._upd_resume = self._upd_resume, None
+        if cb:  # an update finished downloading while TAG was in the background: open the installer now
+            Clock.schedule_once(lambda dt: cb(), 0.6)
         return True
 
     def _gps_begin(self):
