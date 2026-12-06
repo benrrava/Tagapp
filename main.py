@@ -1551,13 +1551,15 @@ class TagApp(App):
         if t == "ping":
             return self.pub("/m", {"t": "pong", "to": i, "t0": m["t0"], "th": ms()})
         if t == "join" and S["phase"] == "lobby":
-            pl.setdefault(i, {"n": m["n"], "cls": "survivor", "role": "surv", "down": 0, "used": 0, "lm": None})
+            pl.setdefault(i, {"n": m["n"], "cls": "survivor", "role": "surv", "down": 0, "used": 0, "lm": None, "nk": 0})
         elif not p:
             return
         elif t == "leave":
             self.drop(i)
         elif t == "cls" and S["phase"] == "lobby":
             p["cls"] = m["cls"]
+        elif t == "nk" and S["phase"] == "lobby":  # "don't make me the killer" switch
+            p["nk"] = 1 if m.get("v") else 0
         elif t == "trk" and S["phase"] == "lobby":
             p["lm"] = m["lm"]
         elif S["phase"] == "play":
@@ -1789,7 +1791,9 @@ class TagApp(App):
         S = self.S
         if len(S["players"]) < 2:
             return
-        k = random.choice(list(S["players"]))
+        # the killer is picked among the players who didn't opt out; only if everybody opted out is it picked among all
+        willing = [i for i, p in S["players"].items() if not p.get("nk")]
+        k = random.choice(willing or list(S["players"]))
         S["lm_track"] = S["players"][k].get("lm") or default_lastman()
         for i, p in S["players"].items():
             p["role"] = "killer" if i == k else "surv"
@@ -1852,7 +1856,7 @@ class TagApp(App):
         self.start_gps()  # asks again if location was denied earlier
         if host:  # show the lobby instantly instead of waiting for the broker round trip
             self.S["players"][self.me] = {"n": self.pname, "cls": "survivor", "role": "surv",
-                                          "down": 0, "used": 0, "lm": None}
+                                          "down": 0, "used": 0, "lm": None, "nk": 0}
             self.render()
             threading.Thread(target=self.host_loop, daemon=True).start()
         else:
@@ -2045,11 +2049,17 @@ class TagApp(App):
         pick.bind(text=lambda i, v: self.send(t="cls", cls=v))
         col.add_widget(pick)
         col.add_widget(L(CLASS_INFO.get(me["cls"], ""), 14, MUTED))
+        nk = bool(me.get("nk"))
+        col.add_widget(B("Not the killer: ON" if nk else "Not the killer: OFF", lambda b: self.send(t="nk", v=0 if nk else 1),
+                         kind="good" if nk else "secondary", height=dp(48)))
+        col.add_widget(L("You are only picked as the killer if everybody else also turns this on." if nk else
+                         "Turn this on if you don't want to be the killer.", 14, MUTED))
         col.add_widget(cap("Players (%d)" % len(S["players"])))
         for i, p in S["players"].items():
             row = Card(orientation="horizontal", fit=False, size_hint_y=None, height=dp(46),
                        padding=[dp(16), 0], spacing=dp(8))
-            row.add_widget(L(p["n"] + (" (you)" if i == self.me else ""), 16, fill=True))
+            row.add_widget(L(p["n"] + (" (you)" if i == self.me else "") + ("  - not killer" if p.get("nk") else ""),
+                             16, fill=True))
             row.add_widget(L(p["cls"], 14, CLASS_COL.get(p["cls"], MUTED), bold=True, align="right",
                              fill=True, size_hint_x=.5))
             col.add_widget(row)
