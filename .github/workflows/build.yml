@@ -69,6 +69,21 @@ jobs:
           key: buildozer-${{ runner.os }}-${{ hashFiles('**/buildozer.spec') }}
           restore-keys: buildozer-${{ runner.os }}-
 
+      - name: Stamp the build number (the app compares it with the newest release)
+        run: echo "BUILD = ${{ github.run_number }}" > "${{ steps.proj.outputs.dir }}/version.py"
+
+      - name: Use the shared signing key (updates only install over the old app if the key never changes)
+        env:
+          KS: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS" ]; then
+            mkdir -p ~/.android
+            echo "$KS" | base64 -d > ~/.android/debug.keystore
+            echo "Using the shared signing key"
+          else
+            echo "::warning::Secret DEBUG_KEYSTORE_B64 is not set: this APK gets a random key and cannot update the one on your phone (see UPDATER.md)."
+          fi
+
       - name: Build debug APK
         working-directory: ${{ steps.proj.outputs.dir }}
         run: |
@@ -84,12 +99,16 @@ jobs:
           name: tag-apk
           path: ${{ steps.proj.outputs.dir }}/bin/*.apk
 
-      - name: Publish APK to a release (direct download on your phone)
+      - name: Publish APK to a release (the app's updater reads the newest one)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "${{ steps.proj.outputs.dir }}"
-          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create latest bin/*.apk \
-            --title "Latest build" \
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true   # the old single "latest" release
+          gh release create "build-${{ github.run_number }}" bin/*.apk \
+            --title "Build ${{ github.run_number }}" \
             --notes "Built from commit ${GITHUB_SHA::7}. Open this page on your phone and tap the .apk to download."
+          # keep only the 3 newest builds
+          gh release list --limit 100 --json tagName --jq '.[3:][].tagName' | while read -r t; do
+            gh release delete "$t" --yes --cleanup-tag || true
+          done
