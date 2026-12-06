@@ -878,8 +878,27 @@ class TagApp(App):
             w.bind(height=fit)
         Clock.schedule_once(fit, 0)
         pop.open()
+        # ask for "install unknown apps" right away, so the download only has to happen once
+        try:
+            import updater
+            if not updater.can_install():
+                status.text = "Allow installs from TAG in the settings that just opened, then come back and press Update now."
+                updater.ask_permission()
+        except ImportError:  # not on Android
+            pass
+        except Exception:
+            print(traceback.format_exc(), flush=True)
 
     def do_update(self, rel, status, go, later, pop, st):
+        try:  # still not allowed? ask again BEFORE downloading, so nothing is downloaded for nothing
+            import updater
+            if not updater.can_install():
+                status.text = "Allow installs from TAG in the settings that just opened, then press Update now again."
+                return updater.ask_permission()
+        except ImportError:
+            pass
+        except Exception:
+            print(traceback.format_exc(), flush=True)
         go.disabled = True
         status.text = "Downloading..."
         later.text = "Cancel"

@@ -2,6 +2,8 @@
 
   latest(repo)            newest release that has an .apk: {"build", "tag", "url", "size", "notes", "page"} or None
   download(url, dest, cb) streams the APK to dest; cb(done_bytes, total_bytes)
+  can_install()           Android: is the "install unknown apps" switch on for this app?
+  ask_permission()        Android: opens that switch's settings screen
   install(path)           Android: opens the system installer for that APK (returns "ok" or "permission")
   open_page(url)          Android: opens a web page / download link in the browser
 
@@ -95,17 +97,32 @@ def diagnose(path):
         return "DEBUG: could not compare (%s)" % str(e)[:80]
 
 
+def can_install():
+    """True when Android lets this app install APKs (the "install unknown apps" switch, asked once per app)."""
+    from jnius import autoclass
+    act = autoclass("org.kivy.android.PythonActivity").mActivity
+    sdk = autoclass("android.os.Build$VERSION").SDK_INT
+    return sdk < 26 or bool(act.getPackageManager().canRequestPackageInstalls())
+
+
+def ask_permission():
+    """Open Android's "allow installs from this app" screen for TAG."""
+    from jnius import autoclass
+    act = autoclass("org.kivy.android.PythonActivity").mActivity
+    Intent = autoclass("android.content.Intent")
+    Uri = autoclass("android.net.Uri")
+    i = Intent(autoclass("android.provider.Settings").ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+               Uri.parse("package:" + act.getPackageName()))
+    act.startActivity(i)
+
+
 def install(path):
     from jnius import autoclass
     act = autoclass("org.kivy.android.PythonActivity").mActivity
     Intent = autoclass("android.content.Intent")
     Uri = autoclass("android.net.Uri")
-    sdk = autoclass("android.os.Build$VERSION").SDK_INT
-    if sdk >= 26 and not act.getPackageManager().canRequestPackageInstalls():
-        # Android asks once per app: send the person to the "allow installs from this app" switch
-        i = Intent(autoclass("android.provider.Settings").ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                   Uri.parse("package:" + act.getPackageName()))
-        act.startActivity(i)
+    if not can_install():
+        ask_permission()
         return "permission"
     # Build the content:// Uri by hand (same shape FileProvider.getUriForFile makes). Looking up the FileProvider
     # class itself fails from a background thread (pyjnius only sees system classes there); the provider declared in
