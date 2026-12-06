@@ -26,6 +26,7 @@ from kivy.utils import escape_markup, get_color_from_hex as hx
 from kivy.base import ExceptionHandler, ExceptionManager
 import traceback
 
+# hu
 
 def show_error(tb):
     """Show a crash traceback on screen (Android hides it otherwise). Safe to call from any thread."""
