@@ -85,13 +85,29 @@ jobs:
           fi
 
       - name: Build debug APK
+        shell: bash
         working-directory: ${{ steps.proj.outputs.dir }}
         run: |
-          # Retry once: first runs sometimes fail on a flaky SDK/NDK download.
-          buildozer -v android debug || {
+          # Retry once: first runs sometimes fail on a flaky SDK/NDK download. Everything is also saved to build.log.
+          buildozer -v android debug 2>&1 | tee build.log || {
             echo "::warning::First attempt failed, retrying once"
-            buildozer -v android debug
+            buildozer -v android debug 2>&1 | tee -a build.log
           }
+
+      - name: On failure, publish the build log as a temporary release you can download
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "${{ steps.proj.outputs.dir }}"
+          [ -f build.log ] || echo "no build.log (failed before the build step)" > build.log
+          # short file with just the interesting parts: the real errors, plus the tail of the log
+          { echo "== error lines (with context) =="; grep -n -B4 -A25 -E "What went wrong|FAILURE:|AAPT|error:|Exception|Traceback" build.log | head -400
+            echo; echo "== last 150 lines =="; tail -n 150 build.log; } > build-errors.txt
+          gh release delete build-log --yes --cleanup-tag 2>/dev/null || true
+          gh release create build-log build-errors.txt build.log --prerelease \
+            --title "Build log (failed run ${{ github.run_number }})" \
+            --notes "Failed build. Download build-errors.txt (short) or build.log (full). This release is deleted by the next successful build."
 
       - name: Upload APK as a build artifact
         uses: actions/upload-artifact@v4
@@ -104,6 +120,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "${{ steps.proj.outputs.dir }}"
+          gh release delete build-log --yes --cleanup-tag 2>/dev/null || true   # temporary failure-log release
           gh release delete latest --yes --cleanup-tag 2>/dev/null || true   # the old single "latest" release
           gh release create "build-${{ github.run_number }}" bin/*.apk \
             --title "Build ${{ github.run_number }}" \
