@@ -119,7 +119,7 @@ CAM_SHRINK = 1.0  # ms per picture: how fast the cushion shrinks back after a ba
 CAM_RISE = 2.0  # ms per picture: how fast the receiver follows the connection getting slower (it follows getting faster at once)
 CAM_BLEND = 140  # ms: the new picture fades in over the old one, so 6 pictures a second look fluid (0 = hard cuts)
 CAM_WATCH_MS = 7000  # a watcher asks again every 3 s; the camera switches itself off this long after the last ask
-GPS_KEEP_MS = 15000  # a clearly worse fix (Wi-Fi/cell) can't replace a good GPS fix younger than this
+GPS_KEEP_MS = 6000  # after this long without a better one, any newer fix is accepted (a moving player must never freeze)
 GPS_MIN_TIME = 1000  # ms between GPS fixes (was 2000: the 1 second "come back" window needs faster fixes)
 GPS_STALL_MS = 25000  # no fix at all for this long while the app is in front: re-register the location listeners
 DEBUG_TOOLS = True  # host-only "Debug" panel (fake players, force start/end...). Set to False for a release build.
@@ -130,6 +130,30 @@ TRACK_EVERY = 1000  # while someone tracks, the killer's phone sends its positio
 TRACKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tracks")  # put songs here; a file starting with "lastman" plays at last man standing
 AUDIO_EXTS = (".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".3gp", ".mid", ".midi")  # what Android can play
 SFX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sfx")  # short sound effects; radar_beep.<any audio ext> plays on every radar update
+
+
+def accept_fix(old, new):
+    """Should location `new` replace `old`? Both are (t_ms, accuracy_m or None, provider, speed_mps or None).
+    The old fix gets less trustworthy every second the player moves, so its accuracy is aged by the distance they
+    could have covered since. Without that, the slightly worse accuracy a phone reports while running was rejected."""
+    if old is None:
+        return True
+    dt = (new[0] - old[0]) / 1000.0
+    if dt < 0:  # measured before the one we already have (a late or batched fix): never jump backwards
+        return False
+    if dt * 1000 >= GPS_KEEP_MS:
+        return True
+    acc, old_acc = new[1], old[1]
+    if old_acc is None:
+        return True
+    if acc is None:
+        return False
+    aged = old_acc + dt * max(old[3] or 0, 3.0)  # 3 m/s: assume at least a jog when the phone gives no speed
+    if new[2] == "gps" and acc <= 30:  # a usable satellite fix always wins: it is where you are NOW
+        return True
+    if new[2] == "network":  # Wi-Fi / cell positions jump around: they must be about as good as what we have
+        return acc <= aged * 1.2
+    return acc <= aged * 1.5 + 5
 
 
 def sfx_path(name):
@@ -1280,6 +1304,8 @@ class TagApp(App):
         self._gps_coarse = False  # location permission is "approximate" only (no ACCESS_FINE_LOCATION)
         self._gps_t0 = self._gps_kick = 0  # when GPS (re)started / last watchdog restart (local ms)
         self._gps_native_ls = None  # keeps the native location listener alive
+        self._gps_plyer = False  # True only when our own listener could not be set up
+        self._fix_meta = (None, None)  # (provider, speed) of self.fix
         self._gps_n = {"plyer": 0, "native": 0}  # location callbacks received per source
         self._lastknown = None  # (lat, lon): the phone's remembered position, used ONLY to centre maps, never as a fix
         self._gps_info = ""  # system location state read when the listeners were registered
@@ -1311,7 +1337,13 @@ class TagApp(App):
         self.camnote = None
         self.load_settings()
         self.held = self._pending = False  # a Talk button is held down / a screen rebuild is waiting
-        self.svc = None  # background service (music + notification timer) while a game is running
+        self.svc = None  # background service (voice, music, notification timer) while we are in a room
+        self._svc_playing = False
+        try:  # a service left over from an app that was killed would still be in its old room
+            from android import AndroidService
+            AndroidService("TAG", "Game running").stop()
+        except Exception:
+            pass
         self._stun_until, self._stunned = None, False  # killer's stun cue (only used when the service isn't running)
         self.genbtn = None  # the "Repair generator" button on a survivor's play screen
         self.decoybtn = None  # the decoy's "send my location" button
@@ -1346,8 +1378,27 @@ class TagApp(App):
         self.connect()  # connect at launch so Host/Join don't wait for DNS + TCP + handshake
         self.home()
         Clock.schedule_interval(self.tick, 0.05)
+        self.add_fps()
         Clock.schedule_interval(self.resync, 10)  # keep every phone's clock offset fresh for the whole game
         return self.outer
+
+    # ---------- FPS counter ----------
+    def add_fps(self):
+        """Small counter in the top-right corner, on top of every screen. It takes no touches."""
+        lb = Label(text="", font_size=sp(11), color=MUTED, size_hint=(None, None), size=(dp(64), dp(18)),
+                   halign="right", valign="middle")
+        lb.text_size = lb.size
+
+        def place(*a):
+            lb.pos = (Window.width - lb.width - dp(6), Window.height - lb.height - dp(3))
+
+        def update(dt):
+            lb.text = "%d FPS" % round(Clock.get_fps())
+            place()
+        Window.add_widget(lb)
+        Window.bind(size=place)
+        place()
+        Clock.schedule_interval(update, 0.5)
 
     # ---------- networking ----------
     def hnow(self):
@@ -1717,6 +1768,13 @@ class TagApp(App):
         except Exception:
             print(traceback.format_exc(), flush=True)
 
+    def on_stop(self):
+        if self.svc:
+            try:
+                self.svc.stop()
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+
     def on_pause(self):
         self._paused = True
         return True
@@ -1742,32 +1800,43 @@ class TagApp(App):
             self._gps_coarse = not check_permission(Permission.ACCESS_FINE_LOCATION)
         except Exception:
             self._gps_coarse = False
-        try:
-            from plyer import gps
-            gps.configure(on_location=self.on_loc, on_status=lambda *a, **k: None)
-            gps.start(minTime=GPS_MIN_TIME, minDistance=0)
-            self.gps_ok = True
-            print("GPS: started (precise permission: %s)" % (not self._gps_coarse), flush=True)
-        except Exception as _e:  # radar just stays off; the game still works
-            print(traceback.format_exc(), flush=True)
-            self._gps_err("plyer start: %s: %s" % (type(_e).__name__, _e))
-            self.gps_ok = self._gps_on = False
-            return
-        self._gps_native()
+        # Our own listener is the main source: it knows each fix's age, speed and provider. plyer is only the
+        # fallback, because running both fed every position in twice, the second time without any of that.
+        if not self._gps_native():
+            try:
+                from plyer import gps
+                gps.configure(on_location=self.on_loc, on_status=lambda *a, **k: None)
+                gps.start(minTime=GPS_MIN_TIME, minDistance=0)
+                self._gps_plyer = True
+            except Exception as _e:  # radar just stays off; the game still works
+                print(traceback.format_exc(), flush=True)
+                self._gps_err("plyer start: %s: %s" % (type(_e).__name__, _e))
+                self.gps_ok = self._gps_on = False
+                return
+        self.gps_ok = True
+        print("GPS: started (precise permission: %s)" % (not self._gps_coarse), flush=True)
         Clock.schedule_interval(self._gps_watch, 5)
 
     def _gps_native(self):
-        """Second, independent way to get fixes. plyer registers every provider in ONE loop on the UI thread and
-        swallows errors, so a single refused provider (e.g. 'gps' when only approximate location is allowed) can
-        leave the phone with gps_ok=True and no fixes at all. Here every provider is tried on its own."""
+        """Register for location updates. Every provider is tried on its own, so a refused one (e.g. 'gps' when only
+        approximate location is allowed) only skips itself. Returns False if this isn't possible (not Android)."""
         try:
             from jnius import autoclass, PythonJavaClass, java_method
             from android.runnable import run_on_ui_thread
         except Exception as e:  # not on Android
             self._gps_err("native GPS unavailable: %s" % str(e)[:70])
-            return
+            return False
         try:
             outer = self
+            clock = autoclass("android.os.SystemClock")
+            sdk = autoclass("android.os.Build$VERSION").SDK_INT
+
+            def deliver(loc, src):
+                age = max(0, (clock.elapsedRealtimeNanos() - loc.getElapsedRealtimeNanos()) // 1000000)
+                outer.on_loc(lat=loc.getLatitude(), lon=loc.getLongitude(),
+                             accuracy=loc.getAccuracy() if loc.hasAccuracy() else None,
+                             speed=loc.getSpeed() if loc.hasSpeed() else None,
+                             provider=loc.getProvider(), age=age, src=src)
 
             class _Listener(PythonJavaClass):
                 __javainterfaces__ = ["android/location/LocationListener"]
@@ -1776,10 +1845,23 @@ class TagApp(App):
                 @java_method("(Landroid/location/Location;)V")
                 def onLocationChanged(self, loc):
                     try:
-                        acc = loc.getAccuracy() if loc.hasAccuracy() else None
-                        outer.on_loc(lat=loc.getLatitude(), lon=loc.getLongitude(), accuracy=acc, src="native")
+                        deliver(loc, "native")
                     except Exception:
                         print(traceback.format_exc(), flush=True)
+
+                # Android 12+ hands over fixes as a list (several at once when the phone batches them)
+                @java_method("(Ljava/util/List;)V", name="onLocationChanged")
+                def onLocationBatch(self, locs):
+                    try:
+                        from jnius import cast
+                        for i in range(locs.size()):
+                            deliver(cast("android.location.Location", locs.get(i)), "native")
+                    except Exception:
+                        print(traceback.format_exc(), flush=True)
+
+                @java_method("(I)V")
+                def onFlushComplete(self, code):
+                    pass
 
                 @java_method("(Ljava/lang/String;)V")
                 def onProviderEnabled(self, p):
@@ -1803,9 +1885,7 @@ class TagApp(App):
                         if loc is None:
                             return
                         from jnius import cast
-                        loc = cast("android.location.Location", loc)
-                        acc = loc.getAccuracy() if loc.hasAccuracy() else None
-                        outer.on_loc(lat=loc.getLatitude(), lon=loc.getLongitude(), accuracy=acc, src="current")
+                        deliver(cast("android.location.Location", loc), "current")
                     except Exception as e:
                         outer._gps_err("one-shot: %s" % str(e)[:70])
                         print(traceback.format_exc(), flush=True)
@@ -1816,6 +1896,21 @@ class TagApp(App):
             once = self._gps_once = _Once()
             old, self._gps_native_ls = self._gps_native_ls, _Listener()
             ls = self._gps_native_ls
+
+            def request(prov):
+                # Android 12+: the old call asks only for "balanced power" accuracy, which newer phones take
+                # literally (coarse, slow updates). Ask for high accuracy explicitly.
+                if sdk >= 31:
+                    try:
+                        b = autoclass("android.location.LocationRequest$Builder")(int(GPS_MIN_TIME))
+                        b.setQuality(100)  # QUALITY_HIGH_ACCURACY
+                        b.setMinUpdateIntervalMillis(int(GPS_MIN_TIME // 2))
+                        b.setMaxUpdateDelayMillis(0)  # no batching: every fix as soon as it exists
+                        lm.requestLocationUpdates(prov, b.build(), act.getMainExecutor(), ls)
+                        return
+                    except Exception as e:
+                        print("GPS high accuracy request %s: %s" % (prov, e), flush=True)
+                lm.requestLocationUpdates(prov, int(GPS_MIN_TIME), 0.0, ls)
 
             @run_on_ui_thread
             def register():
@@ -1843,7 +1938,7 @@ class TagApp(App):
                     except Exception as e:
                         info.append("%s ?" % prov)
                     try:
-                        lm.requestLocationUpdates(prov, int(GPS_MIN_TIME), 0.0, ls)
+                        request(prov)
                     except Exception as e:
                         print("GPS provider %s skipped: %s" % (prov, e), flush=True)
                         outer._gps_err("%s provider: %s" % (prov, str(e)[:70]))
@@ -1860,8 +1955,10 @@ class TagApp(App):
                     print("getCurrentLocation unavailable: %s" % e, flush=True)
                 outer._gps_info = ", ".join(info)
             register()
+            return True
         except Exception:
             print(traceback.format_exc(), flush=True)
+            return False
 
     def _gps_err(self, msg):
         if msg not in self._gps_errs:
@@ -1896,16 +1993,18 @@ class TagApp(App):
             self._gps_coarse = not check_permission(Permission.ACCESS_FINE_LOCATION)
         except Exception:
             pass
-        try:
-            from plyer import gps
+        if self._gps_plyer:
             try:
-                gps.stop()
+                from plyer import gps
+                try:
+                    gps.stop()
+                except Exception:
+                    pass
+                gps.start(minTime=GPS_MIN_TIME, minDistance=0)
             except Exception:
-                pass
-            gps.start(minTime=GPS_MIN_TIME, minDistance=0)
-        except Exception:
-            print(traceback.format_exc(), flush=True)
-        self._gps_native()
+                print(traceback.format_exc(), flush=True)
+        else:
+            self._gps_native()
 
     def _gps_watch(self, dt):
         """Every 5 s: if location is on but no fix has arrived for a while, start the listeners again."""
@@ -1925,19 +2024,21 @@ class TagApp(App):
         if la is None or lo is None:
             return
         acc = k.get("accuracy")
+        provider, speed = k.get("provider"), k.get("speed")
+        got = ms() - age  # when the position was measured
 
         def put(dt):
-            # plyer listens to EVERY location provider, so a rough network fix (Wi-Fi/cell, often 50-1000 m off,
-            # typical indoors) would overwrite a good GPS fix. Keep the better one while it is still fresh.
             old, now = self.fix, ms()
-            if age and old:  # a remembered position never replaces a real one
+            if src == "lastknown" and old:  # a remembered position never replaces a real one
                 return
-            if old and old[2] and acc and acc > old[2] * 1.5 + 5 and now - old[3] < GPS_KEEP_MS:
+            prev = (old[3], old[2]) + self._fix_meta if old else None
+            if not accept_fix(prev, (got, acc, provider, speed)):
                 return
+            self._fix_meta = (provider, speed)
             if not old or now - getattr(self, "_gps_logged", 0) > 30000:
                 self._gps_logged = now
                 print("GPS fix: accuracy %s m" % acc, flush=True)
-            self.fix = (la, lo, acc, now - age)
+            self.fix = (la, lo, acc, got)
         Clock.schedule_once(put)
 
     def fresh_fix(self):
@@ -3082,7 +3183,7 @@ class TagApp(App):
         if files:
             col.add_widget(cap("Killer theme"))
             ts = SafeSpinner(text=self.track, values=files)
-            ts.bind(text=lambda i, v: (self.stop_preview(), setattr(self, "track", v), self.warm_preview(v)))
+            ts.bind(text=lambda i, v: (self.stop_preview(), setattr(self, "track", v), self.write_ctl(), self.warm_preview(v)))
             col.add_widget(ts)
             col.add_widget(self.preview_btn("killer", ts))
             col.add_widget(L("Plays for you only if you are the killer.", 14, MUTED))
@@ -4559,9 +4660,11 @@ class TagApp(App):
         self.audio(key if self.song_on else None)  # song_on: this player's own switch
 
     def sync_service(self):
-        """Start the background service when a game begins and stop it when it ends."""
+        """The service starts as soon as we are in a room (so voice is already connected when the round starts)
+        and stops when we leave it."""
         S = self.S
-        want = bool(S) and S["phase"] == "play" and self.me in S["players"]
+        want = bool(S) and self.me in S["players"]
+        playing = want and S["phase"] == "play"
         if want and not self.svc:
             try:
                 from android import AndroidService
@@ -4581,7 +4684,8 @@ class TagApp(App):
                         request_permissions([Permission.RECORD_AUDIO])
                 except Exception:
                     print(traceback.format_exc(), flush=True)
-                self.vmic = "off"  # every game starts with the mic off
+                self.vmic = "off"
+                self._svc_playing = False
                 self.write_ctl()
                 svc = AndroidService("TAG", "Game running")
                 svc.start(json.dumps({"code": self.code, "me": self.me, "off": self.off,
@@ -4596,6 +4700,17 @@ class TagApp(App):
             except Exception:
                 print(traceback.format_exc(), flush=True)
             self.svc = None
+        if playing and not self._svc_playing and self.svc:  # a new round
+            try:
+                os.remove(os.path.join(self.user_data_dir, "music.json"))
+            except OSError:
+                pass
+            self.svc_music_failed = self._dead_fb = False
+            self.music_err, self._music_mtime = "", 0
+            self._svc_t0 = time.time()
+            self.vmic = "off"  # every game starts with the mic off
+            self.write_ctl()  # also tells the service the killer theme picked in the lobby
+        self._svc_playing = playing
 
     def svc_report(self):
         """The service's latest status, or None if it isn't reporting (never started, crashed, or killed)."""
@@ -4685,7 +4800,7 @@ class TagApp(App):
                 p = os.path.join(self.user_data_dir, "voice.json")
                 with open(p + ".tmp", "w") as f:
                     json.dump({"mic": self.vmic, "hear": self.vhear, "song": self.song_on, "song_vol": self.song_vol,
-                               "vgain": self.voice_gain, "off": self.off}, f)
+                               "vgain": self.voice_gain, "off": self.off, "track": self.track or ""}, f)
                 os.replace(p + ".tmp", p)
         except Exception:
             print(traceback.format_exc(), flush=True)

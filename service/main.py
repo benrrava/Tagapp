@@ -13,6 +13,7 @@ from jnius import autoclass
 
 BROKER, PFX = "broker.hivemq.com", "dbdtag/"
 CHANNEL = "tag_game"
+LOBBY_TIMEOUT = 20 * 60  # s without any room change before an abandoned service stops itself
 QUIET_LAST, QUIET_VOL = 60000, 0.5  # final minute: song at 50% (keep in sync with main.py)
 
 
@@ -313,7 +314,7 @@ def track_path(key, S):
             files = audio_files()  # any song can be a last-man song; default: a lastman* file, else the first
             name = next((f for f in files if f.startswith("lastman")), files[0] if files else "")
     else:
-        name = KILLER_TRACK
+        name = ctl.get("track") or KILLER_TRACK
         if not name:
             files = audio_files()  # any song can be a killer theme
             name = files[0] if files else ""
@@ -398,9 +399,9 @@ def on_message(c, u, msg):
 
 
 # ---------- voice chat ----------
-# 8 kHz 16-bit mono, sent as 100 ms packets compressed to 8-bit mu-law (~8 KB/s while talking).
+# 8 kHz 16-bit mono, sent as 60 ms packets compressed to 8-bit mu-law (~8 KB/s while talking).
 # Push-to-talk: packets are only sent while the Talk button is held. QoS 0 for low latency.
-RATE, CHUNK_BYTES = 8000, 1600
+RATE, CHUNK_BYTES = 8000, 960  # 60 ms per packet (was 100 ms): less waiting before the first sound
 ctl = {"mic": "off", "hear": True, "song": True, "song_vol": 1.0, "vgain": 2.5}  # vgain 2.5 = voices 2.5x louder
 vstat = {"sent": 0, "rx": 0, "played": 0, "peak": 0, "mic": "idle", "err": ""}  # shown in the app, to see where voice breaks
 VOICE_STATUS = os.path.join(os.path.dirname(CTL), "voicestat.json") if CTL else None
@@ -434,6 +435,7 @@ def read_ctl():
                 d = json.load(f)
             _ctl_mtime[0] = m  # only once it parsed: a half-written file is simply read again next time
             ctl["mic"], ctl["hear"] = d.get("mic", "off"), bool(d.get("hear", True))
+            ctl["track"] = d.get("track") or ""
             ctl["song"] = bool(d.get("song", True))  # the player's own "song on/off" switch
             ctl["song_vol"] = max(0.0, min(1.0, float(d.get("song_vol", 1.0))))  # song volume slider
             ctl["off"] = float(d.get("off", ctl.get("off", OFF)))  # the app keeps re-measuring the clock offset
@@ -466,7 +468,7 @@ def voice_in(kind, data):
         q = jit.setdefault(sid, collections.deque())
         q.append(pcm)
         vstat["played"] += 1
-        while len(q) > 6:  # cap the delay at ~600 ms: drop the oldest audio instead of lagging
+        while len(q) > 10:  # cap the delay at ~600 ms: drop the oldest audio instead of lagging
             q.popleft()
         seen[sid] = time.time()
 
@@ -522,7 +524,7 @@ def capture_loop():
             last_on = time.time()
         else:
             if rec is None:
-                time.sleep(0.1)  # idle: poll the Talk button state ten times a second
+                time.sleep(0.02)  # idle: notice the Talk button almost at once
                 continue
             if time.time() - last_on > 10:  # not talking for a while: release the mic (indicator goes away)
                 try:
@@ -536,7 +538,7 @@ def capture_loop():
             continue                       # so the next press starts instantly with no clipped first word
         if rec is None:
             try:
-                size = max(AudioRecord.getMinBufferSize(RATE, 16, 2), CHUNK_BYTES * 4)
+                size = max(AudioRecord.getMinBufferSize(RATE, 16, 2), 6400)
                 for src in (7, 1):  # 7 = VOICE_COMMUNICATION (echo/noise processing); 1 = plain MIC if a phone rejects it
                     rec = AudioRecord(src, RATE, 16, 2, size)
                     if rec.getState() == 1:  # 1 = STATE_INITIALIZED; anything else is almost always a denied mic permission
@@ -599,7 +601,7 @@ def capture_loop():
                 vstat["err"] = "publish failed rc=%s (not connected to the broker?)" % info.rc
         except Exception:
             vstat["err"] = traceback.format_exc().strip().splitlines()[-1][-120:]
-        if zero_run >= 80:  # ~8 s of pure digital silence while talking: Android has probably muted this recorder
+        if zero_run >= 133:  # ~8 s of pure digital silence while talking: Android has probably muted this recorder
             log("mic silent for 8 s, building a new recorder")  # (what pressing the button off and on again used to fix)
             vstat["rebuilt"] = vstat.get("rebuilt", 0) + 1
             try:
@@ -639,7 +641,7 @@ def playback_loop():
                 else:
                     playing.discard(sid)
         if not chunks:
-            time.sleep(0.03)
+            time.sleep(0.01)
             continue
         n = min(len(c) for c in chunks)
         mixed = chunks[0][:n]
@@ -733,6 +735,8 @@ def main():
     static_diagnostics()
     last = None
     seen_play = False
+    idle_since = time.time()  # last time anything happened, to give up if the app vanished while in the lobby
+    idle_state = None
     last_vol = None
     got_state = False
     preloading = False
@@ -754,14 +758,29 @@ def main():
                 log("first game state received")
             if S["phase"] == "play":
                 seen_play = True
-            elif seen_play:  # the round ended: the room is back on the lobby screen
+            elif seen_play:  # the round ended: stay connected for the next one, but forget this one
                 win = "Killer wins" if S.get("last") == "killer" else "Survivors win"
                 stop_audio()
+                release_ready()
+                tried.clear()
+                with vlock:
+                    jit.clear()
+                    playing.clear()
+                seen_play = preloading = was_stunned = False
+                stun_until = last_vol = None
+                last = "lobby"  # keeps "game over" in the notification until the next round
+                idle_since = time.time()
                 notify("TAG - game over", win)
-                time.sleep(4)
-                break
             me = S["players"].get(ME)
             if S["phase"] != "play" or not me:
+                read_ctl()
+                if S is not idle_state:
+                    idle_state, idle_since = S, time.time()
+                    if last is None:
+                        notify("TAG - in the room", "Voice connected, waiting for the round")
+                        last = "lobby"
+                if time.time() - idle_since > LOBBY_TIMEOUT:
+                    break
                 continue
             h = ms() + ctl.get("off", OFF)
             killer = me["role"] == "killer"
