@@ -99,8 +99,14 @@ GEN_TOL = 5  # degrees of forgiveness either side of the green zone
 GEN_SPEED = 210  # needle speed, degrees per second
 GEN_FIX_MAX_AGE = 5000  # ms: a GPS fix older than this can't prove you are on the spot
 GEN_GPS_SLACK = 5  # metres of benefit of the doubt when the GPS reports it is inaccurate (0 = strict 10 m circle)
-CAM_W, CAM_H = 80, 60  # spectator camera: one picture is this many pixels (a portrait phone sends 60 x 80)
-CAM_FPS = 2  # pictures per second
+CAM_W, CAM_H = 128, 96  # spectator camera: one picture is this many pixels (a portrait phone sends 96 x 128)
+CAM_FPS = 6  # pictures per second (while the scene moves; a still scene sends about 1 per second, see CAM_KEEP_MS)
+CAM_Q = (58, 46, 36, 28, 20, 14)  # JPEG quality steps, best first: each picture uses the best one that fits in CAM_MAX
+CAM_MAX = 1200  # target bytes per picture (the worst case; a calm scene is usually 600-1000)
+CAM_LIGHT = 108  # auto exposure: the darker areas are lifted until the scene's shadows sit around this brightness (0-255)
+CAM_GAIN = 8  # ...but never by more than this factor (a dark room is mostly sensor noise)
+CAM_KEEP_MS = 1000  # a picture that has not changed is only resent this often
+CAM_STILL = 2.0  # "has not changed" = a 16 x 12 thumbnail moved less than this on average (0-255)
 CAM_DARK = 6  # average brightness (0-255) below this = phone in a pocket / covered (lower = less touchy)
 CAM_DARK_FRAMES = 3  # ...and it must stay that dark for this many pictures in a row (1.5 s) before "covered" is sent
 CAM_WATCH_MS = 7000  # a watcher asks again every 3 s; the camera switches itself off this long after the last ask
@@ -466,9 +472,113 @@ if HAVE_SCAN:
             time.sleep(max(0, 1.0 / CAM_FPS - (time.time() - t0)))
 
 
-# ---------- spectator camera: tiny, grainy "found footage" pictures ----------
-# A picture is 80x60 (or 60x80), 16 brightness levels, zlib-packed: about 1 KB. It is only sent while a caught player
-# is watching, and a phone that sees (almost) nothing, e.g. in a pocket, sends a 3-byte "covered" note instead.
+# ---------- spectator camera: small colour pictures ----------
+# A picture is 128x96 (or 96x128) JPEG. Every picture of a size has the same JPEG header (tables, size...), so only the
+# picture data is sent and the receiver puts the header back: about 0.6-1.2 KB, auto-exposed so dark corners show up.
+# Only sent while a caught player is watching; a picture that did not change is only resent once a second, and a phone
+# that sees (almost) nothing, e.g. in a pocket, sends a 1-byte "covered" note instead.
+# Packet byte 0: bit 7 = new format, bit 6 = portrait, bit 5 = covered, low bits = JPEG quality step (CAM_Q).
+# (Byte 0 of 0 or 1 is the old 80x60 green picture, kept only as a fallback for a phone whose Pillow can't do JPEG.)
+try:
+    from PIL import Image as CamImg, ImageChops, ImageDraw, ImageOps
+    _CAM_BOX = getattr(getattr(CamImg, "Resampling", CamImg), "BOX")
+    HAVE_PIL = True
+except Exception:
+    HAVE_PIL = False
+_CAM_HDR, _CAM_LUT = {}, {}
+
+
+def _cam_jpeg(im, lv):
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=CAM_Q[lv], subsampling=2, optimize=False)  # fixed tables = a header that never changes
+    return b.getvalue()
+
+
+def _cam_hdr(w, h, lv):
+    """The constant start of every JPEG of this size and quality, up to the start of the picture data."""
+    k = (w, h, lv)
+    if k not in _CAM_HDR:
+        d = _cam_jpeg(CamImg.new("RGB", (w, h), (90, 120, 150)), lv)
+        i = 2
+        while i + 4 <= len(d):  # walk the markers until the start-of-scan one is done
+            m = d[i + 1]
+            i += 2 + (d[i + 2] << 8 | d[i + 3])
+            if m == 0xDA:
+                break
+        _CAM_HDR[k] = d[:i]
+    return _CAM_HDR[k]
+
+
+def _cam_lut(g):
+    """Auto exposure curve: shadows get g times brighter, highlights stay put (y = x*g / (1 + (g-1)*x/255))."""
+    k = int(g * 10 + .5)
+    if k not in _CAM_LUT:
+        g = k / 10
+        _CAM_LUT[k] = [min(255, int(v * g / (1 + (g - 1) * v / 255) + .5)) for v in range(256)] * 3
+    return _CAM_LUT[k]
+
+
+def _cam_encode_jpg(pixels, size, dark_ok, info, st):
+    w, h = size
+    ow, oh = (CAM_W, CAM_H) if w >= h else (CAM_H, CAM_W)
+    im = CamImg.frombytes("RGBA", size, pixels).convert("RGB").resize((ow, oh), _CAM_BOX)  # box filter = free denoising
+    hist = im.convert("L").histogram()
+    n, now = ow * oh, time.time()
+    dark = sum(i * c for i, c in enumerate(hist)) / n < CAM_DARK
+    if info is not None:
+        info["dark"] = dark
+    if dark and dark_ok:
+        if st is not None:
+            if st.get("cov") and now - st["t"] < CAM_KEEP_MS / 1000:
+                return None
+            st["cov"], st["t"], st["th"] = True, now, None
+        return b"\xa0"
+    # auto exposure: judge the scene by its darker part (40th percentile), so one bright lamp can't hold the gain down
+    acc = med = 0
+    for i, c in enumerate(hist):
+        acc += c
+        if acc >= n * .4:
+            med = i
+            break
+    g = gt = min(CAM_GAIN, max(1., CAM_LIGHT * (255 - med) / (max(med, 1) * (255 - CAM_LIGHT))))
+    if st is not None:  # eases in (brighter scene: fast, darker scene: slow) and ignores small wobble, so it never flickers
+        g0 = st.get("g")
+        if g0 is not None:
+            g = g0 if abs(gt - g0) < g0 * .08 else g0 + (gt - g0) * (.6 if gt < g0 else .25)
+        st["g"] = g
+    if g > 1.05:
+        im = im.point(_cam_lut(g))
+    if st is not None:  # same picture as the last one sent? then say nothing (the screen keeps the old one)
+        th = im.resize((16, 12) if ow >= oh else (12, 16), _CAM_BOX).tobytes()
+        old = st.get("th")
+        if old and now - st["t"] < CAM_KEEP_MS / 1000 and sum(abs(a - b) for a, b in zip(th, old)) < len(th) * CAM_STILL:
+            return None
+        st["cov"], st["t"], st["th"] = False, now, th
+    for lv in range(len(CAM_Q)):  # the best quality that stays under the byte budget
+        d, hd = _cam_jpeg(im, lv), _cam_hdr(ow, oh, lv)
+        if len(d) - len(hd) - 2 <= CAM_MAX:
+            break
+    if d[:len(hd)] != hd or d[-2:] != b"\xff\xd9":
+        raise ValueError("unexpected JPEG layout")
+    return bytes((0x80 | (0x40 if ow < oh else 0) | lv,)) + d[len(hd):-2]  # no header, no end marker
+
+
+def _cam_decode_jpg(p):
+    f = p[0]
+    if f & 0x20:
+        return CAM_W, CAM_H, None
+    lv = f & 15
+    if lv >= len(CAM_Q):
+        return None
+    w, h = (CAM_H, CAM_W) if f & 0x40 else (CAM_W, CAM_H)
+    im = CamImg.open(io.BytesIO(_cam_hdr(w, h, lv) + bytes(p[1:]) + b"\xff\xd9"))  # our own header: the size can't lie
+    return w, h, im.convert("RGB").tobytes()
+
+
+# --- old format (80x60, 16 grey levels with a green tint, zlib): only used when JPEG doesn't work on this phone ---
+CAM_OLD = ((80, 60), (60, 80))
+
+
 def _cam_palette(l):  # greenish night-vision tint
     v = l * 255 // 15
     return bytes((int(v * .55), v, int(v * .6)))
@@ -478,11 +588,9 @@ CAM_PAL3 = [_cam_palette(l) for l in range(16)]
 CAM_PAL2 = [CAM_PAL3[b >> 4] + CAM_PAL3[b & 15] for b in range(256)]  # one packed byte = two pixels
 
 
-def cam_encode(pixels, size, dark_ok=True, info=None):
-    """RGBA bytes of any size -> packet. Byte 0 = flags (1 = covered), bytes 1-2 = width, height.
-    dark_ok=False sends the (dark) picture anyway instead of a "covered" note; info["dark"] reports whether it was dark."""
+def _cam_encode_old(pixels, size, dark_ok, info):
     w, h = size
-    ow, oh = (CAM_W, CAM_H) if w >= h else (CAM_H, CAM_W)
+    ow, oh = CAM_OLD[0] if w >= h else CAM_OLD[1]
     xs = [((x * w) // ow + w // (2 * ow)) * 4 + 1 for x in range(ow)]  # green channel is close enough to brightness
     vals = []
     for y in range(oh):
@@ -500,45 +608,80 @@ def cam_encode(pixels, size, dark_ok=True, info=None):
     return bytes((0, ow, oh)) + zlib.compress(packed, 6)
 
 
+def _cam_decode_old(p):
+    fl, w, h = p[0], p[1], p[2]
+    if (w, h) not in CAM_OLD:
+        return None
+    if fl & 1:
+        return w, h, None
+    d = zlib.decompressobj().decompress(bytes(p[3:]), w * h // 2 + 1)  # never inflate more than one picture
+    if len(d) != w * h // 2:
+        return None
+    return w, h, b"".join(CAM_PAL2[b] for b in d)
+
+
+def cam_encode(pixels, size, dark_ok=True, info=None, st=None):
+    """RGBA bytes of any size -> packet, or None when there is nothing new to send.
+    dark_ok=False sends the (dark) picture anyway instead of a "covered" note; info["dark"] reports whether it was dark;
+    st is a dict the caller keeps between pictures (auto exposure, last picture sent); without it every picture is sent."""
+    if CAM_JPG:
+        return _cam_encode_jpg(pixels, size, dark_ok, info, st)
+    if st is not None:  # old format is big: two pictures a second at most
+        now = time.time()
+        if now - st.get("t", 0) < .5:
+            return None
+        st["t"] = now
+    return _cam_encode_old(pixels, size, dark_ok, info)
+
+
 def cam_decode(p):
     """packet -> (w, h, rgb bytes) or (w, h, None) when covered, or None for anything that isn't a valid picture
     (the broker is public, so whatever arrives is checked strictly)."""
     try:
-        if not 3 <= len(p) <= 8000:
+        if not 1 <= len(p) <= 6000:
             return None
-        fl, w, h = p[0], p[1], p[2]
-        if (w, h) not in ((CAM_W, CAM_H), (CAM_H, CAM_W)):
-            return None
-        if fl & 1:
-            return w, h, None
-        d = zlib.decompressobj().decompress(bytes(p[3:]), w * h // 2 + 1)  # never inflate more than one picture
-        if len(d) != w * h // 2:
-            return None
-        return w, h, b"".join(CAM_PAL2[b] for b in d)
+        if p[0] & 0x80:
+            return _cam_decode_jpg(p) if HAVE_PIL else None
+        return _cam_decode_old(p) if len(p) >= 3 else None
     except Exception:
         return None
 
 
+def _cam_selftest():
+    """Is JPEG (with the header trick) working on this phone? A flat colour picture must come back as that colour."""
+    try:
+        if not HAVE_PIL:
+            return False
+        r = _cam_decode_jpg(_cam_encode_jpg(bytes((90, 120, 150, 255)) * (160 * 120), (160, 120), True, None, None))
+        c = r[2][(60 * CAM_W + 64) * 3:][:3]
+        return r[:2] == (CAM_W, CAM_H) and all(abs(c[i] - (90, 120, 150)[i]) < 14 for i in range(3))
+    except Exception:
+        print(traceback.format_exc(), flush=True)
+        return False
+
+
+CAM_JPG = _cam_selftest()
+
+
 def cam_test_image(seed, now):
-    """A made-up camera picture for the debug bots: a bright blob drifting over a gradient, plus grain."""
+    """A made-up camera picture for the debug bots: a bright blob drifting over a colour gradient, plus grain."""
     w, h = 120, 160
+    if not HAVE_PIL:
+        return bytes((60, 60, 60, 255)) * (w * h), (w, h)
     t = now / 1000.0
     bx, by = w / 2 + 35 * sin(t * 1.3 + len(seed)), h / 2 + 50 * sin(t * .9)
-    out = bytearray(w * h * 4)
-    i = 0
-    for y in range(h):
-        base = 40 + y * 60 // h
-        for x in range(w):
-            d2 = (x - bx) ** 2 + (y - by) ** 2
-            v = max(0, min(255, base + (150 if d2 < 400 else (60 if d2 < 1000 else 0)) + random.randint(-12, 12)))
-            out[i] = out[i + 1] = out[i + 2] = v
-            out[i + 3] = 255
-            i += 4
-    return bytes(out), (w, h)
+    im = ImageOps.colorize(CamImg.linear_gradient("L").resize((w, h)), (15, 45, 95), (205, 160, 90))
+    dr = ImageDraw.Draw(im)
+    dr.rectangle((14, 96, 52, 150), fill=(40, 110, 60))
+    dr.ellipse((bx - 22, by - 22, bx + 22, by + 22), fill=(255, 150, 60))
+    dr.ellipse((bx - 10, by - 10, bx + 10, by + 10), fill=(255, 240, 200))
+    grain = CamImg.effect_noise((w, h), 14)
+    im = ImageChops.add(im, CamImg.merge("RGB", (grain, grain, grain)), 1.0, -128)
+    return im.convert("RGBA").tobytes(), (w, h)
 
 
 class CamView(FloatLayout):
-    """The monitor: a tiny picture blown up with hard pixels, scanlines, a blinking REC dot, a clock."""
+    """The monitor: a small colour picture blown up, scanlines, a blinking REC dot, a clock."""
     def __init__(self, **k):
         super().__init__(**k)
         self.tex, self.blink = None, True
@@ -558,7 +701,7 @@ class CamView(FloatLayout):
     def set_rgb(self, w, h, rgb):
         if self.tex is None or tuple(self.tex.size) != (w, h):
             self.tex = Texture.create(size=(w, h), colorfmt="rgb")
-            self.tex.mag_filter = self.tex.min_filter = "nearest"  # chunky pixels, no smoothing
+            self.tex.mag_filter = self.tex.min_filter = "linear"  # smooth enlargement hides the JPEG blocks ("nearest" = chunky pixels)
             self.tex.flip_vertical()
         self.tex.blit_buffer(rgb, colorfmt="rgb", bufferfmt="ubyte")
         self.redraw()
@@ -584,7 +727,7 @@ class CamView(FloatLayout):
                 x, y = self.x + (self.width - w) / 2, self.y + (self.height - h) / 2
                 Color(1, 1, 1, 1)
                 Rectangle(texture=self.tex, pos=(x, y), size=(w, h))
-                Color(0, 0, 0, .25)  # scanlines
+                Color(0, 0, 0, .14)  # scanlines (light, so the colours stay clean)
                 yy = y
                 while yy < y + h:
                     Rectangle(pos=(x, yy), size=(w, dp(1.2)))
@@ -993,6 +1136,7 @@ class TagApp(App):
         self._bot_watch, self._bot_last = {}, {}  # host: debug bots whose (made-up) camera is being watched
         self._cam_on, self._cam_pv, self._cam_ev, self._cam_hold = False, None, None, 0
         self._dark_n = 0  # pictures in a row that were dark
+        self._cam_st = {}  # my camera's auto exposure and last picture sent (reset every time the camera starts)
         self._cam_loop = False  # debug: my own camera is on and I'm watching it (camera test)
         self.camnote = None
         self.load_settings()
@@ -2840,8 +2984,9 @@ class TagApp(App):
 
     # ---------- spectator camera ----------
     # A caught player taps Spectate, picks a live survivor and asks (watch, every 3 s) to see that phone's camera.
-    # Only then does that phone switch its camera on and publish ~2 tiny pictures a second on its own topic;
-    # 7 s after the last ask the camera goes off again. Nobody watching = no camera, no data.
+    # Only then does that phone switch its camera on and publish up to CAM_FPS small colour pictures a second on its
+    # own topic (a still scene: about one a second); 7 s after the last ask the camera goes off again.
+    # Nobody watching = no camera, no data.
     def toggle_cam(self, *a):
         self.cam_share = not self.cam_share
         self.save_settings()
@@ -2874,10 +3019,11 @@ class TagApp(App):
 
     def spec_play(self, sp, now):
         """Jitter buffer: show the pictures on a fixed beat (one every 1/CAM_FPS s) however unevenly they arrive.
-        Playing starts once two are waiting (a one-picture cushion); if the queue runs dry it re-buffers."""
+        Playing starts once two are waiting (a one-picture cushion); if the queue runs dry it re-buffers.
+        After a lull (a still scene sends one picture a second) the next picture is shown at once, no cushion."""
         q = sp["q"]
         if sp["buf"]:
-            if len(q) < 2:
+            if len(q) < 2 and not (q and now - sp.get("shown", 0) > 600):
                 return
             sp["buf"], sp["next"] = False, now
         if now < sp["next"]:
@@ -2887,6 +3033,7 @@ class TagApp(App):
             return
         del q[:-3]  # fell far behind: skip the oldest so the delay never builds up
         w, h, rgb = q.pop(0)
+        sp["shown"] = now
         sp["dark"] = rgb is None
         if rgb is None:
             sp["view"].tex = None
@@ -2900,14 +3047,15 @@ class TagApp(App):
         if self._cam_on and code and c:
             info = {}
             # a dim room or a hand passing over the lens is not a pocket: only call it "covered" after a few dark pictures
-            pkt = cam_encode(pixels, size, self._dark_n >= CAM_DARK_FRAMES, info)
+            pkt = cam_encode(pixels, size, self._dark_n >= CAM_DARK_FRAMES, info, self._cam_st)
             self._dark_n = self._dark_n + 1 if info.get("dark") else 0
-            c.publish(PFX + code + "/cam/" + self.me, pkt, qos=0)
+            if pkt is not None:  # None = the same picture as the last one sent
+                c.publish(PFX + code + "/cam/" + self.me, pkt, qos=0)
 
     def cam_start(self):
         if self._cam_on or not HAVE_SCAN:
             return
-        self._cam_on, self._dark_n = True, 0
+        self._cam_on, self._dark_n, self._cam_st = True, 0, {}  # (_cam_st: auto exposure + the last picture sent)
         try:
             pv = self._cam_pv = CamPreview(size_hint=(1, 1), disabled=True, opacity=0)  # never seen, never touched
             pv.on_frame = self.cam_frame
@@ -2917,7 +3065,7 @@ class TagApp(App):
                 self._cam_ev = None
                 if self._cam_on and self._cam_pv is pv:
                     try:
-                        pv.connect_camera(camera_id="back", enable_analyze_pixels=True, analyze_pixels_resolution=160,
+                        pv.connect_camera(camera_id="back", enable_analyze_pixels=True, analyze_pixels_resolution=256,
                                           enable_photo=False, enable_video=False, enable_zoom_gesture=False,
                                           enable_focus_gesture=False)
                     except Exception:
