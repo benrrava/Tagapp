@@ -146,6 +146,8 @@ def set_music_status(state, err=""):
 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(TRACKS)))  # streamplayer.py sits next to main.py / tracks/
+import wire  # noqa: E402  (compact network format, also next to main.py; must match the app's copy)
+PFX = wire.PFX
 try:
     import streamplayer  # noqa: E402
     streamplayer.set_logger(lambda *a: log(*a))
@@ -386,7 +388,9 @@ def on_connect(c, u, f, rc, p):
 def on_message(c, u, msg):
     try:
         if msg.topic.endswith("/state"):
-            st["S"] = json.loads(msg.payload)
+            S = wire.decode(msg.payload)  # None = empty / unreadable packet: keep the state we have
+            if S is not None:
+                st["S"] = S
         elif msg.topic.endswith("/va") or msg.topic.endswith("/vt"):
             voice_in(msg.topic[-2:], msg.payload)
     except Exception:
