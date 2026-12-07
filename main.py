@@ -1272,6 +1272,8 @@ class TagApp(App):
         self._gps_coarse = False  # location permission is "approximate" only (no ACCESS_FINE_LOCATION)
         self._gps_t0 = self._gps_kick = 0  # when GPS (re)started / last watchdog restart (local ms)
         self._gps_native_ls = None  # keeps the native location listener alive
+        self._gps_n = {"plyer": 0, "native": 0}  # location callbacks received per source
+        self._gps_info = ""  # system location state read when the listeners were registered
         self._gps_errs = []  # last few GPS start-up problems, shown on screen (logcat is not always at hand)
         self.kpos = None  # latest killer-distance reading (survivors)
         self._down_seen, self._lm_seen, self._ndeaths, self._dc_init = set(), False, 0, False  # death sound bookkeeping
@@ -1766,7 +1768,7 @@ class TagApp(App):
                 def onLocationChanged(self, loc):
                     try:
                         acc = loc.getAccuracy() if loc.hasAccuracy() else None
-                        outer.on_loc(lat=loc.getLatitude(), lon=loc.getLongitude(), accuracy=acc)
+                        outer.on_loc(lat=loc.getLatitude(), lon=loc.getLongitude(), accuracy=acc, src="native")
                     except Exception:
                         print(traceback.format_exc(), flush=True)
 
@@ -1794,12 +1796,24 @@ class TagApp(App):
                         lm.removeUpdates(old)
                     except Exception:
                         pass
+                info = []
+                try:
+                    info.append("system location %s" % ("ON" if lm.isLocationEnabled() else "OFF"))
+                except Exception:
+                    pass
                 for prov in ("gps", "network", "fused"):  # an unknown or refused provider only skips itself
+                    try:
+                        on = lm.isProviderEnabled(prov)
+                        last = lm.getLastKnownLocation(prov)
+                        info.append("%s %s%s" % (prov, "on" if on else "OFF", ", last-known yes" if last else ""))
+                    except Exception as e:
+                        info.append("%s ?" % prov)
                     try:
                         lm.requestLocationUpdates(prov, int(GPS_MIN_TIME), 0.0, ls)
                     except Exception as e:
                         print("GPS provider %s skipped: %s" % (prov, e), flush=True)
                         outer._gps_err("%s provider: %s" % (prov, str(e)[:70]))
+                outer._gps_info = ", ".join(info)
             register()
         except Exception:
             print(traceback.format_exc(), flush=True)
@@ -1823,7 +1837,11 @@ class TagApp(App):
             st = "started, no fix yet (%ds)" % ((ms() - self._gps_t0) / 1000)
         else:
             st = "not started"
-        return "GPS: %s | permission: %s%s" % (st, perm, ("\n" + "\n".join(self._gps_errs)) if self._gps_errs else "")
+        extra = "\ncallbacks: plyer %d, native %d" % (self._gps_n["plyer"], self._gps_n["native"])
+        if self._gps_info:
+            extra += "\n" + self._gps_info
+        return "GPS: %s | permission: %s%s%s" % (st, perm, extra,
+                                                 ("\n" + "\n".join(self._gps_errs)) if self._gps_errs else "")
 
     def _gps_restart(self):
         """Register the location listeners again (permission changed, or no fix arrives)."""
@@ -1855,6 +1873,8 @@ class TagApp(App):
             self._gps_restart()
 
     def on_loc(self, **k):  # called from a Java thread
+        src = k.pop("src", "plyer")
+        self._gps_n[src] = self._gps_n.get(src, 0) + 1
         la, lo = k.get("lat"), k.get("lon")
         if la is None or lo is None:
             return
