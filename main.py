@@ -90,9 +90,10 @@ STUN_RANGE = 30  # metres: a stun only lands if the killer is this close (the ki
 STUN_VIBRATION = {"start": [0, 450, 120, 450, 120, 450], "end": [0, 120, 90, 120]}  # killer's stun cue, [wait, buzz, wait, buzz...] ms (keep in sync with service/main.py)
 GEN_RADIUS = 5  # metres: a generator spot is 10 m wide (a circle with a 5 m radius)
 GEN_STEPS = 5  # repair minigames needed to finish one generator
-GEN_CUT_MS = 2000  # every finished minigame takes this much off the match timer
+GEN_CUT_MS = 2000  # default: every finished minigame takes this much off the match timer (the host can change it)
+GEN_CUT_PRESETS = [1, 2, 3, 5, 10, 15, 30]  # seconds off the match timer per minigame (spinner shortcuts; "Custom..." takes any number)
 GEN_GRACE_MS = 1000  # leaving the spot cancels the minigame unless you are back within this time
-GEN_MAX = 10  # most generators the host can ask for
+GEN_PRESETS = 10  # the generator spinner lists 0..this many; "Custom..." takes any number, there is no upper limit
 GEN_HITS = 3  # skill-check hits in a row that make up one minigame (a miss starts the count again)
 GEN_ZONE = 46  # width of the green zone on the dial, degrees
 GEN_TOL = 5  # degrees of forgiveness either side of the green zone
@@ -399,11 +400,19 @@ def gen_label(n):
     return "No generators" if n == 0 else ("1 generator" if n == 1 else "%d generators" % n)
 
 
+def gen_cut(S):
+    """Seconds that one finished repair minigame takes off the match timer (the host's setting, 0 = nothing)."""
+    try:
+        return max(0, int(S.get("gcut", GEN_CUT_MS // 1000)))
+    except (TypeError, ValueError):
+        return GEN_CUT_MS // 1000
+
+
 def time_table(kind):
     """Spinner label -> value for the host's time settings."""
     if kind == "len":
         return {len_label(m): m for m in LEN_PRESETS}
-    presets = {"relsec": REL_PRESETS, "lmsec": LMS_PRESETS, "lmrev": LMS_REV_PRESETS}[kind]
+    presets = {"relsec": REL_PRESETS, "lmsec": LMS_PRESETS, "lmrev": LMS_REV_PRESETS, "gcut": GEN_CUT_PRESETS}[kind]
     return {rel_label(x): x for x in presets}
 
 
@@ -2341,7 +2350,8 @@ class TagApp(App):
         self.pub_state()
 
     def gen_progress(self, p, gi):
-        """Host: one repair minigame of generator gi was finished. It counts, and takes GEN_CUT_MS off the match timer."""
+        """Host: one repair minigame of generator gi was finished. It counts, and takes the host's chosen number of
+        seconds (gen_cut) off the match timer."""
         S = self.S
         gens = gens_on(S)
         if not isinstance(gi, int) or not 0 <= gi < len(gens) or ms() < S["start"]:
@@ -2351,7 +2361,7 @@ class TagApp(App):
             return
         g["d"] = g.get("d", 0) + 1
         if counts_down(S):  # an infinite match has no timer to shorten until the last-survivor cut
-            S["end"] -= GEN_CUT_MS
+            S["end"] -= gen_cut(S) * 1000
         if g["d"] >= GEN_STEPS:
             self.rs_event("%s finished generator %d" % (p["n"], gi + 1))
 
@@ -2626,7 +2636,7 @@ class TagApp(App):
         self.S = {"phase": "lobby", "players": {}, "lm": False, "lm_at": 0,
                   "stun": {"until": 0}, "start": 0, "rel": 0, "end": 0, "area": None, "sreq": None,
                   "len": 15, "relsec": 20, "lmsec": LMS_SEC, "lmrev": LMS_REV, "lm_cut": 0, "trk": {},
-                  "gens": [], "ngen": 0}
+                  "gens": [], "ngen": 0, "gcut": GEN_CUT_MS // 1000}
         self.go("".join(random.choices(string.ascii_uppercase, k=5)), True)
 
     def do_join(self, *a):
@@ -2912,20 +2922,24 @@ class TagApp(App):
                              14, MUTED))
         ng, placed = int(S.get("ngen") or 0), len(S.get("gens") or [])
         col.add_widget(cap("Generators"))
+        gc = gen_cut(S)
         if self.host:
-            col.add_widget(L("Survivors repair them: %d repairs each, and every repair takes %d s off the match timer. "
-                             "Everyone sees where they are on the map, the killer too." % (GEN_STEPS, GEN_CUT_MS // 1000),
-                             14, MUTED))
-            sp_g = SafeSpinner(text=gen_label(ng), values=[gen_label(n) for n in range(GEN_MAX + 1)])
-            sp_g.bind(text=lambda i, v: self.set_ngen(v))
+            col.add_widget(L("Survivors repair them: %d repairs each. Everyone sees where they are on the map, the "
+                             "killer too. Pick \"Custom...\" to type any number." % GEN_STEPS, 14, MUTED))
+            sp_g = SafeSpinner(text=gen_label(ng), values=[gen_label(n) for n in range(GEN_PRESETS + 1)] + ["Custom..."])
+            sp_g.bind(text=lambda i, v: self.pick_ngen(v))
             col.add_widget(sp_g)
             if ng:
+                col.add_widget(L("Each repair takes this much off the match timer", 14, MUTED))
+                sp_gc = SafeSpinner(text=rel_label(gc), values=[rel_label(x) for x in GEN_CUT_PRESETS] + ["Custom..."])
+                sp_gc.bind(text=lambda i, v: self.pick_time("gcut", v))
+                col.add_widget(sp_gc)
                 col.add_widget(B("Place generators on map", self.pick_gens, kind="secondary"))
                 ok = min(placed, ng) >= ng
                 col.add_widget(L("%d of %d placed%s" % (min(placed, ng), ng, "" if ok else " - only the placed ones count"), 14, GREEN if ok else AMBER))
         else:
-            col.add_widget(L("%s%s" % (gen_label(ng), (" (%d repairs each, %d s off the timer per repair)" % (
-                GEN_STEPS, GEN_CUT_MS // 1000)) if ng else ""), 14, MUTED))
+            col.add_widget(L("%s%s" % (gen_label(ng), (" (%d repairs each, %s off the timer per repair)" % (
+                GEN_STEPS, rel_label(gc))) if ng else ""), 14, MUTED))
         if self.host:
             n = len(S["players"])
             if n < 2:
@@ -3088,13 +3102,29 @@ class TagApp(App):
                 self.S[kind] = v
                 self.pub_state()
 
+    def pick_ngen(self, label):
+        """Host: the generator spinner changed ('Custom...' opens a number box, no upper limit)."""
+        if label == "Custom...":
+            return self.custom_time("ngen")
+        self.set_ngen(label)
+
     def custom_time(self, kind):
         mins = kind == "len"
+        # (lowest, highest or None for no limit, title)
         lo, hi, title = {"len": (0, 600, "Match length"), "relsec": (5, 1800, "Killer release delay"),
                          "lmsec": (10, 1800, "Last survivor timer"),
-                         "lmrev": (5, 600, "Live location time")}[kind]
-        tbox = field("Minutes (0 = infinite)" if mins else "Seconds (%d to %d)" % (lo, hi), input_filter="int",
-                     input_type="number", font_size=sp(30), height=dp(70))
+                         "lmrev": (5, 600, "Live location time"),
+                         "gcut": (0, None, "Time off per repair"),
+                         "ngen": (0, None, "Generators")}[kind]
+        if kind == "ngen":
+            hint, ask = "Number of generators (0 = none)", "number of generators"
+        elif kind == "gcut":
+            hint, ask = "Seconds off per repair (0 = none)", "number of seconds each finished repair takes off the match timer, or 0 for none"
+        elif mins:
+            hint, ask = "Minutes (0 = infinite)", "number of minutes, or 0 for no time limit"
+        else:
+            hint, ask = "Seconds (%d to %d)" % (lo, hi), "number of seconds"
+        tbox = field(hint, input_filter="int", input_type="number", font_size=sp(30), height=dp(70))
         box = BoxLayout(orientation="vertical", spacing=dp(10), padding=[dp(6), dp(10), dp(6), dp(6)])
         pop = popup(title, box, size_hint=(.9, None), height=dp(390))
 
@@ -3103,11 +3133,11 @@ class TagApp(App):
                 v = int(tbox.ti.text)
             except ValueError:
                 return
-            self.set_time(kind, max(lo, min(v, hi)))
+            v = max(lo, v if hi is None else min(v, hi))
+            self.set_time(kind, v)
             pop.dismiss()
         tbox.ti.bind(on_text_validate=save)
-        for w in (L("Type the %s." % ("number of minutes, or 0 for no time limit" if mins else "number of seconds"),
-                    15, MUTED, align="center"), tbox, B("Save", save, kind="good"),
+        for w in (L("Type the %s." % ask, 15, MUTED, align="center"), tbox, B("Save", save, kind="good"),
                   B("Cancel", lambda b: pop.dismiss(), kind="secondary")):
             box.add_widget(w)
         pop.bind(on_dismiss=lambda *x: Clock.schedule_once(lambda dt: self.render()))  # resets the spinner text
@@ -3914,7 +3944,8 @@ class TagApp(App):
         def finish():
             self.send(t="gen", g=gi)
             self.vibrate([0, 60, 60, 60, 60, 160])
-            close("Repair done! -%d s on the match timer." % (GEN_CUT_MS // 1000), GREEN)
+            cut = gen_cut(self.S or {})
+            close("Repair done! -%s on the match timer." % rel_label(cut) if cut else "Repair done!", GREEN)
 
         def tap(*a):
             if st["end"] or ms() < st["lock"]:
