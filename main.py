@@ -121,6 +121,7 @@ CAM_BLEND = 140  # ms: the new picture fades in over the old one, so 6 pictures 
 CAM_WATCH_MS = 7000  # a watcher asks again every 3 s; the camera switches itself off this long after the last ask
 GPS_KEEP_MS = 15000  # a clearly worse fix (Wi-Fi/cell) can't replace a good GPS fix younger than this
 GPS_MIN_TIME = 1000  # ms between GPS fixes (was 2000: the 1 second "come back" window needs faster fixes)
+GPS_STALL_MS = 25000  # no fix at all for this long while the app is in front: re-register the location listeners
 DEBUG_TOOLS = True  # host-only "Debug" panel (fake players, force start/end...). Set to False for a release build.
 DOWN_RANGE = 60  # metres: "I'm caught" is only accepted if the killer is this close (guards against stray presses)
 CHECK_TIMEOUT = 8000  # ms to wait for the killer's phone to answer a distance check
@@ -1268,6 +1269,9 @@ class TagApp(App):
         self._last = None
         self.fix = None  # latest own GPS fix: (lat, lon, accuracy, local ms)
         self.gps_ok = self._gps_on = False
+        self._gps_coarse = False  # location permission is "approximate" only (no ACCESS_FINE_LOCATION)
+        self._gps_t0 = self._gps_kick = 0  # when GPS (re)started / last watchdog restart (local ms)
+        self._gps_native_ls = None  # keeps the native location listener alive
         self.kpos = None  # latest killer-distance reading (survivors)
         self._down_seen, self._lm_seen, self._ndeaths, self._dc_init = set(), False, 0, False  # death sound bookkeeping
         self.pings = []  # killer: this match's survivor pings [{n, t, pts:[{id, n, la, lo, down}]}]
@@ -1708,6 +1712,8 @@ class TagApp(App):
     def on_resume(self):  # e.g. back from system settings after enabling location
         self._paused = False
         self._resumed_at = time.time()
+        if self.gps_ok:
+            self._gps_restart()  # e.g. precise location was just allowed in the system settings
         self.start_gps()
         cb, self._upd_resume = self._upd_resume, None
         if cb:  # an update finished downloading while TAG was in the background: open the installer now
@@ -1718,6 +1724,12 @@ class TagApp(App):
         if self._gps_on:
             return
         self._gps_on = True
+        self._gps_t0 = ms()
+        try:
+            from android.permissions import Permission, check_permission
+            self._gps_coarse = not check_permission(Permission.ACCESS_FINE_LOCATION)
+        except Exception:
+            self._gps_coarse = False
         try:
             from plyer import gps
             gps.configure(on_location=self.on_loc, on_status=lambda *a, **k: None)
@@ -1726,6 +1738,95 @@ class TagApp(App):
         except Exception:  # radar just stays off; the game still works
             print(traceback.format_exc(), flush=True)
             self.gps_ok = self._gps_on = False
+            return
+        self._gps_native()
+        Clock.schedule_interval(self._gps_watch, 5)
+
+    def _gps_native(self):
+        """Second, independent way to get fixes. plyer registers every provider in ONE loop on the UI thread and
+        swallows errors, so a single refused provider (e.g. 'gps' when only approximate location is allowed) can
+        leave the phone with gps_ok=True and no fixes at all. Here every provider is tried on its own."""
+        try:
+            from jnius import autoclass, PythonJavaClass, java_method
+            from android.runnable import run_on_ui_thread
+        except Exception:  # not on Android
+            return
+        try:
+            outer = self
+
+            class _Listener(PythonJavaClass):
+                __javainterfaces__ = ["android/location/LocationListener"]
+                __javacontext__ = "app"
+
+                @java_method("(Landroid/location/Location;)V")
+                def onLocationChanged(self, loc):
+                    try:
+                        acc = loc.getAccuracy() if loc.hasAccuracy() else None
+                        outer.on_loc(lat=loc.getLatitude(), lon=loc.getLongitude(), accuracy=acc)
+                    except Exception:
+                        print(traceback.format_exc(), flush=True)
+
+                @java_method("(Ljava/lang/String;)V")
+                def onProviderEnabled(self, p):
+                    pass
+
+                @java_method("(Ljava/lang/String;)V")
+                def onProviderDisabled(self, p):
+                    pass
+
+                @java_method("(Ljava/lang/String;ILandroid/os/Bundle;)V")
+                def onStatusChanged(self, p, st, extras):
+                    pass
+
+            act = autoclass("org.kivy.android.PythonActivity").mActivity
+            lm = act.getSystemService(autoclass("android.content.Context").LOCATION_SERVICE)
+            old, self._gps_native_ls = self._gps_native_ls, _Listener()
+            ls = self._gps_native_ls
+
+            @run_on_ui_thread
+            def register():
+                if old is not None:
+                    try:
+                        lm.removeUpdates(old)
+                    except Exception:
+                        pass
+                for prov in ("gps", "network", "fused"):  # an unknown or refused provider only skips itself
+                    try:
+                        lm.requestLocationUpdates(prov, int(GPS_MIN_TIME), 0.0, ls)
+                    except Exception as e:
+                        print("GPS provider %s skipped: %s" % (prov, e), flush=True)
+            register()
+        except Exception:
+            print(traceback.format_exc(), flush=True)
+
+    def _gps_restart(self):
+        """Register the location listeners again (permission changed, or no fix arrives)."""
+        self._gps_t0 = ms()
+        try:
+            from android.permissions import Permission, check_permission
+            self._gps_coarse = not check_permission(Permission.ACCESS_FINE_LOCATION)
+        except Exception:
+            pass
+        try:
+            from plyer import gps
+            try:
+                gps.stop()
+            except Exception:
+                pass
+            gps.start(minTime=GPS_MIN_TIME, minDistance=0)
+        except Exception:
+            print(traceback.format_exc(), flush=True)
+        self._gps_native()
+
+    def _gps_watch(self, dt):
+        """Every 5 s: if location is on but no fix has arrived for a while, start the listeners again."""
+        if not self.gps_ok or self._paused:
+            return
+        last = max(self.fix[3] if self.fix else 0, self._gps_t0, self._gps_kick)
+        if ms() - last > GPS_STALL_MS:
+            self._gps_kick = ms()
+            print("GPS: no fix for %d s, restarting listeners" % ((ms() - last) / 1000), flush=True)
+            self._gps_restart()
 
     def on_loc(self, **k):  # called from a Java thread
         la, lo = k.get("lat"), k.get("lon")
@@ -2232,6 +2333,8 @@ class TagApp(App):
     def radar_text(self, h):
         if not self.gps_ok:
             return "Radar off\nlocation not allowed"
+        if self._gps_coarse:
+            return "Radar needs PRECISE location\nApp settings > Permissions > Location > Use precise location"
         if h < self.S["rel"]:
             return "Waiting\nstarts when the killer is released"
         left = self.lms_left(h)
@@ -3140,7 +3243,10 @@ class TagApp(App):
         for w in (L("Type the %s." % ask, 15, MUTED, align="center"), tbox, B("Save", save, kind="good"),
                   B("Cancel", lambda b: pop.dismiss(), kind="secondary")):
             box.add_widget(w)
-        pop.bind(on_dismiss=lambda *x: Clock.schedule_once(lambda dt: self.render()))  # resets the spinner text
+
+        def after_close(*a):  # resets the spinner text. Must return None: a truthy return value cancels the dismiss
+            Clock.schedule_once(lambda dt: self.render())
+        pop.bind(on_dismiss=after_close)
         pop.open()
         Clock.schedule_once(lambda dt: setattr(tbox.ti, "focus", True), .3)
 
