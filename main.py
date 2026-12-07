@@ -1735,6 +1735,7 @@ class TagApp(App):
             gps.configure(on_location=self.on_loc, on_status=lambda *a, **k: None)
             gps.start(minTime=GPS_MIN_TIME, minDistance=0)
             self.gps_ok = True
+            print("GPS: started (precise permission: %s)" % (not self._gps_coarse), flush=True)
         except Exception:  # radar just stays off; the game still works
             print(traceback.format_exc(), flush=True)
             self.gps_ok = self._gps_on = False
@@ -1840,6 +1841,9 @@ class TagApp(App):
             old, now = self.fix, ms()
             if old and old[2] and acc and acc > old[2] * 1.5 + 5 and now - old[3] < GPS_KEEP_MS:
                 return
+            if not old or now - getattr(self, "_gps_logged", 0) > 30000:
+                self._gps_logged = now
+                print("GPS fix: accuracy %s m" % acc, flush=True)
             self.fix = (la, lo, acc, now)
         Clock.schedule_once(put)
 
@@ -2335,6 +2339,12 @@ class TagApp(App):
             return "Radar off\nlocation not allowed"
         if self._gps_coarse:
             return "Radar needs PRECISE location\nApp settings > Permissions > Location > Use precise location"
+        if not self.fix:
+            return "No GPS fix yet (%ds since start)\nlocation permission OK, waiting for the phone's first position" % (
+                (ms() - self._gps_t0) / 1000)
+        if ms() - self.fix[3] > 20000:
+            return "GPS fix lost (%ds ago)\nlast accuracy %s m" % ((ms() - self.fix[3]) / 1000,
+                                                                  int(self.fix[2]) if self.fix[2] else "?")
         if h < self.S["rel"]:
             return "Waiting\nstarts when the killer is released"
         left = self.lms_left(h)
