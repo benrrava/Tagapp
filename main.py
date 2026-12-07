@@ -96,6 +96,7 @@ GEN_TOL = 5  # degrees of forgiveness either side of the green zone
 GEN_SPEED = 210  # needle speed, degrees per second
 GEN_FIX_MAX_AGE = 5000  # ms: a GPS fix older than this can't prove you are on the spot
 GEN_GPS_SLACK = 5  # metres of benefit of the doubt when the GPS reports it is inaccurate (0 = strict 10 m circle)
+GPS_KEEP_MS = 15000  # a clearly worse fix (Wi-Fi/cell) can't replace a good GPS fix younger than this
 GPS_MIN_TIME = 1000  # ms between GPS fixes (was 2000: the 1 second "come back" window needs faster fixes)
 DEBUG_TOOLS = True  # host-only "Debug" panel (fake players, force start/end...). Set to False for a release build.
 DOWN_RANGE = 60  # metres: "I'm caught" is only accepted if the killer is this close (guards against stray presses)
@@ -1250,8 +1251,16 @@ class TagApp(App):
         la, lo = k.get("lat"), k.get("lon")
         if la is None or lo is None:
             return
-        fix = (la, lo, k.get("accuracy"))
-        Clock.schedule_once(lambda dt: setattr(self, "fix", fix + (ms(),)))
+        acc = k.get("accuracy")
+
+        def put(dt):
+            # plyer listens to EVERY location provider, so a rough network fix (Wi-Fi/cell, often 50-1000 m off,
+            # typical indoors) would overwrite a good GPS fix. Keep the better one while it is still fresh.
+            old, now = self.fix, ms()
+            if old and old[2] and acc and acc > old[2] * 1.5 + 5 and now - old[3] < GPS_KEEP_MS:
+                return
+            self.fix = (la, lo, acc, now)
+        Clock.schedule_once(put)
 
     def fresh_fix(self):
         f = self.fix
