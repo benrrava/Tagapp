@@ -1785,8 +1785,27 @@ class TagApp(App):
                 def onStatusChanged(self, p, st, extras):
                     pass
 
+            class _Once(PythonJavaClass):  # LocationManager.getCurrentLocation: one fix as soon as possible (Android 11+)
+                __javainterfaces__ = ["java/util/function/Consumer"]
+                __javacontext__ = "app"
+
+                @java_method("(Ljava/lang/Object;)V")
+                def accept(self, loc):
+                    try:
+                        if loc is None:
+                            return
+                        from jnius import cast
+                        loc = cast("android.location.Location", loc)
+                        acc = loc.getAccuracy() if loc.hasAccuracy() else None
+                        outer.on_loc(lat=loc.getLatitude(), lon=loc.getLongitude(), accuracy=acc, src="current")
+                    except Exception as e:
+                        outer._gps_err("one-shot: %s" % str(e)[:70])
+                        print(traceback.format_exc(), flush=True)
+
             act = autoclass("org.kivy.android.PythonActivity").mActivity
             lm = act.getSystemService(autoclass("android.content.Context").LOCATION_SERVICE)
+            now_ms = autoclass("java.lang.System")
+            once = self._gps_once = _Once()
             old, self._gps_native_ls = self._gps_native_ls, _Listener()
             ls = self._gps_native_ls
 
@@ -1797,7 +1816,7 @@ class TagApp(App):
                         lm.removeUpdates(old)
                     except Exception:
                         pass
-                info = []
+                info, best = [], None
                 try:
                     info.append("system location %s" % ("ON" if lm.isLocationEnabled() else "OFF"))
                 except Exception:
@@ -1808,6 +1827,10 @@ class TagApp(App):
                         last = lm.getLastKnownLocation(prov)
                         if last:
                             outer._lastknown = (last.getLatitude(), last.getLongitude())
+                            age = int(now_ms.currentTimeMillis() - last.getTime())
+                            if 0 <= age < 60000 and (best is None or age < best[0]):
+                                acc = last.getAccuracy() if last.hasAccuracy() else None
+                                best = (age, last.getLatitude(), last.getLongitude(), acc)
                         info.append("%s %s%s" % (prov, "on" if on else "OFF", ", last-known yes" if last else ""))
                     except Exception as e:
                         info.append("%s ?" % prov)
@@ -1816,6 +1839,17 @@ class TagApp(App):
                     except Exception as e:
                         print("GPS provider %s skipped: %s" % (prov, e), flush=True)
                         outer._gps_err("%s provider: %s" % (prov, str(e)[:70]))
+                if best:  # a position that is under a minute old: use it right away, with its real age
+                    outer.on_loc(lat=best[1], lon=best[2], accuracy=best[3], src="lastknown", age=best[0])
+                try:  # ask for one fix right now instead of waiting for the regular updates (Android 11+)
+                    ex = act.getMainExecutor()
+                    for prov in ("fused", "network", "gps"):
+                        try:
+                            lm.getCurrentLocation(prov, None, ex, once)
+                        except Exception as e:
+                            print("getCurrentLocation %s: %s" % (prov, e), flush=True)
+                except Exception as e:
+                    print("getCurrentLocation unavailable: %s" % e, flush=True)
                 outer._gps_info = ", ".join(info)
             register()
         except Exception:
@@ -1840,7 +1874,7 @@ class TagApp(App):
             st = "started, no fix yet (%ds)" % ((ms() - self._gps_t0) / 1000)
         else:
             st = "not started"
-        extra = "\ncallbacks: plyer %d, native %d" % (self._gps_n["plyer"], self._gps_n["native"])
+        extra = "\ncallbacks: " + ", ".join("%s %d" % kv for kv in sorted(self._gps_n.items()))
         if self._gps_info:
             extra += "\n" + self._gps_info
         return "GPS: %s | permission: %s%s%s" % (st, perm, extra,
@@ -1877,6 +1911,7 @@ class TagApp(App):
 
     def on_loc(self, **k):  # called from a Java thread
         src = k.pop("src", "plyer")
+        age = int(k.pop("age", 0) or 0)  # ms: a remembered position keeps its real age, so it never looks fresher than it is
         self._gps_n[src] = self._gps_n.get(src, 0) + 1
         la, lo = k.get("lat"), k.get("lon")
         if la is None or lo is None:
@@ -1887,12 +1922,14 @@ class TagApp(App):
             # plyer listens to EVERY location provider, so a rough network fix (Wi-Fi/cell, often 50-1000 m off,
             # typical indoors) would overwrite a good GPS fix. Keep the better one while it is still fresh.
             old, now = self.fix, ms()
+            if age and old:  # a remembered position never replaces a real one
+                return
             if old and old[2] and acc and acc > old[2] * 1.5 + 5 and now - old[3] < GPS_KEEP_MS:
                 return
             if not old or now - getattr(self, "_gps_logged", 0) > 30000:
                 self._gps_logged = now
                 print("GPS fix: accuracy %s m" % acc, flush=True)
-            self.fix = (la, lo, acc, now)
+            self.fix = (la, lo, acc, now - age)
         Clock.schedule_once(put)
 
     def fresh_fix(self):
