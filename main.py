@@ -1,4 +1,5 @@
 import io, json, os, random, string, threading, time, zlib
+import wire  # compact network format (wire.py): binary packing, per-player topics, state compression
 from math import asin, ceil, cos, radians, sin, sqrt
 import paho.mqtt.client as mqtt
 from kivy.app import App
@@ -56,7 +57,7 @@ class _ShowErrors(ExceptionHandler):
 
 ExceptionManager.add_handler(_ShowErrors())
 
-BROKER, PFX = "broker.hivemq.com", "dbdtag/"
+BROKER, PFX = "broker.hivemq.com", wire.PFX
 CLASSES = ["survivor", "stunner", "healer", "tracker", "decoy"]
 CLASS_LIMIT = {"stunner": 2, "healer": 2, "tracker": 1, "decoy": 1}  # most players who can pick a class ("survivor" has no limit)
 CLASS_BONUS = {"decoy": {"stunner": 1}}  # every player with this class raises another class's limit (decoy: +1 stunner)
@@ -1011,6 +1012,7 @@ class TagApp(App):
         self._dead_fb = False  # the in-app song is playing only because the service never reported in
         self._join_ext = False  # the join timeout was already extended once (still connecting / app was paused)
         self._entered = False  # subscribed to the room topics (the join message can be sent)
+        self._state_pkt = None  # host: the last room state we published (an identical one is not sent again)
         self._resumed_at = 0  # when the app last came back from a pause (permission dialogs pause it)
         self._paused = False  # the app is in the background (Android blocks opening the installer from there)
         self._upd_resume = None  # an install waiting for the app to come back to the foreground
@@ -1037,10 +1039,17 @@ class TagApp(App):
     def hnow(self):
         return ms() + self.off
 
-    def pub(self, topic, obj, retain=False):
+    def pub(self, topic, obj, retain=False, force=False):
         if not self.code or not self.c:  # we already left the room: a late timer (e.g. a clock-sync ping) has nowhere to go
             return
-        self.c.publish(PFX + self.code + topic, json.dumps(obj), qos=1, retain=retain)
+        if topic == "/m":
+            topic = wire.route(obj)  # a message for one player goes to that player's own topic only
+        pkt = wire.encode(obj, state=topic == "/state")
+        if topic == "/state":
+            if pkt == self._state_pkt and not force:  # nothing changed since the last one: the broker already holds it
+                return
+            self._state_pkt = pkt
+        self.c.publish(PFX + self.code + topic, pkt, qos=wire.qos(obj), retain=retain)
 
     def send(self, **m):
         m["id"] = self.me
@@ -1066,8 +1075,10 @@ class TagApp(App):
             try:
                 if "/cam/" in msg.topic:  # a live camera picture (binary, not JSON) of the player being watched
                     return self.on_cam_raw(msg.topic.rsplit("/", 1)[-1], msg.payload)
-                m = json.loads(msg.payload)
-                kind = msg.topic.split("/")[-1]
+                m = wire.decode(msg.payload)
+                if m is None:  # empty (a wiped retained state) or not ours: ignore
+                    return
+                kind = "m" if "/u/" in msg.topic else msg.topic.split("/")[-1]  # /u/<me> = addressed to me, same handlers as /m
                 if kind == "h" and self.host:
                     # host logic runs right here on the MQTT thread, so joins, clock-sync pings and
                     # game actions are handled even while the app is in the background (the Kivy
@@ -1088,10 +1099,13 @@ class TagApp(App):
     def enter_room(self):
         c = self.c
         self._entered = True
-        c.subscribe([(PFX + self.code + "/state", 1), (PFX + self.code + "/m", 1)])
+        c.subscribe([(PFX + self.code + "/state", 1), (PFX + self.code + "/m", 1),
+                     (PFX + self.code + "/u/" + self.me, 1)])  # /u/<me>: messages addressed to this phone only
         if self.host:
             c.subscribe(PFX + self.code + "/h", 1)
-            self.pub_state()
+            for b in self.dbg_bots() if self.S else []:  # debug bots also get their own addressed messages (watch)
+                c.subscribe(PFX + self.code + "/u/" + b, 1)
+            self.pub_state(force=True)
         Clock.schedule_once(self.joined)
 
     def joined(self, dt):
@@ -1980,8 +1994,8 @@ class TagApp(App):
                 self.rad.text = txt
 
     # ---------- host logic (authoritative) ----------
-    def pub_state(self):
-        self.pub("/state", self.S, retain=True)
+    def pub_state(self, force=False):
+        self.pub("/state", self.S, retain=True, force=force)
 
     def host_handle(self, m):
         S, t, i = self.S, m["t"], m["id"]
@@ -3093,6 +3107,10 @@ class TagApp(App):
                 k += 1
             S["players"]["bot%d" % k] = {"n": "Bot%d" % k, "cls": "survivor", "role": "surv", "down": 0, "used": 0,
                                          "lm": None, "nk": 0, "bot": 1}
+            try:
+                self.c.subscribe(PFX + self.code + "/u/bot%d" % k, 1)  # a bot's addressed messages (watch) reach the host
+            except Exception:
+                print(traceback.format_exc(), flush=True)
 
     def dbg_bots(self):
         return [i for i, p in self.S["players"].items() if p.get("bot")]
@@ -3380,7 +3398,7 @@ class TagApp(App):
                 return
             try:
                 if self.host:  # tell everyone, then wipe the retained room state
-                    self.c.publish(PFX + code + "/m", json.dumps({"t": "closed"}), qos=1)
+                    self.c.publish(PFX + code + "/m", wire.encode({"t": "closed"}), qos=1)
                     self.c.publish(PFX + code + "/state", b"", qos=1, retain=True)
                 else:
                     self.send(t="leave")
@@ -3406,11 +3424,12 @@ class TagApp(App):
         self._bot_watch.clear()
         with self.lock:
             try:
-                self.c.unsubscribe([PFX + self.code + t for t in ("/state", "/m", "/h")])
+                self.c.unsubscribe([PFX + self.code + t for t in ("/state", "/m", "/h", "/u/" + str(self.me))]
+                                   + [PFX + self.code + "/u/" + b for b in (self.dbg_bots() if self.S else [])])
             except Exception:
                 print(traceback.format_exc(), flush=True)
             self.host = False
-            self.S = self.me = self.code = self.tok = self._last = self._ph = None
+            self.S = self.me = self.code = self.tok = self._last = self._ph = self._state_pkt = None
             self.best, self.off, self._lm_sent, self.samples = 1e9, 0, 0, []
             self.kpos, self._kp_t = None, 0
             self.toks = {}
