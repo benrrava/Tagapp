@@ -1,4 +1,4 @@
-import io, json, os, random, string, threading, time
+import io, json, os, random, string, threading, time, zlib
 from math import asin, ceil, cos, radians, sin, sqrt
 import paho.mqtt.client as mqtt
 from kivy.app import App
@@ -18,6 +18,8 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.slider import Slider
 from kivy.uix.anchorlayout import AnchorLayout
 from kivy.uix.widget import Widget
+from kivy.uix.floatlayout import FloatLayout
+from kivy.graphics.texture import Texture
 from kivy.core.window import Window
 from kivy.core.text import Label as CoreLabel
 from kivy.graphics import Color, Ellipse, Line, Rectangle, RoundedRectangle
@@ -96,6 +98,10 @@ GEN_TOL = 5  # degrees of forgiveness either side of the green zone
 GEN_SPEED = 210  # needle speed, degrees per second
 GEN_FIX_MAX_AGE = 5000  # ms: a GPS fix older than this can't prove you are on the spot
 GEN_GPS_SLACK = 5  # metres of benefit of the doubt when the GPS reports it is inaccurate (0 = strict 10 m circle)
+CAM_W, CAM_H = 80, 60  # spectator camera: one picture is this many pixels (a portrait phone sends 60 x 80)
+CAM_FPS = 2  # pictures per second
+CAM_DARK = 14  # average brightness (0-255) below this = phone in a pocket / covered: only a "covered" note is sent
+CAM_WATCH_MS = 7000  # a watcher asks again every 3 s; the camera switches itself off this long after the last ask
 GPS_KEEP_MS = 15000  # a clearly worse fix (Wi-Fi/cell) can't replace a good GPS fix younger than this
 GPS_MIN_TIME = 1000  # ms between GPS fixes (was 2000: the 1 second "come back" window needs faster fixes)
 DEBUG_TOOLS = True  # host-only "Debug" panel (fake players, force start/end...). Set to False for a release build.
@@ -442,6 +448,144 @@ if HAVE_SCAN:
                     break
             except Exception:
                 print(traceback.format_exc(), flush=True)
+
+    class CamPreview(Preview):
+        """Hidden camera that hands tiny pictures to on_frame while a caught player is watching."""
+        on_frame = None
+
+        def analyze_pixels_callback(self, pixels, image_size, image_pos, scale, mirror):
+            t0 = time.time()
+            try:
+                if self.on_frame:
+                    self.on_frame(pixels, image_size)
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+            # throttle: while this thread sleeps the preview skips frames, so the camera work stays at ~CAM_FPS
+            time.sleep(max(0, 1.0 / CAM_FPS - (time.time() - t0)))
+
+
+# ---------- spectator camera: tiny, grainy "found footage" pictures ----------
+# A picture is 80x60 (or 60x80), 16 brightness levels, zlib-packed: about 1 KB. It is only sent while a caught player
+# is watching, and a phone that sees (almost) nothing, e.g. in a pocket, sends a 3-byte "covered" note instead.
+def _cam_palette(l):  # greenish night-vision tint
+    v = l * 255 // 15
+    return bytes((int(v * .55), v, int(v * .6)))
+
+
+CAM_PAL3 = [_cam_palette(l) for l in range(16)]
+CAM_PAL2 = [CAM_PAL3[b >> 4] + CAM_PAL3[b & 15] for b in range(256)]  # one packed byte = two pixels
+
+
+def cam_encode(pixels, size):
+    """RGBA bytes of any size -> packet. Byte 0 = flags (1 = covered), bytes 1-2 = width, height."""
+    w, h = size
+    ow, oh = (CAM_W, CAM_H) if w >= h else (CAM_H, CAM_W)
+    xs = [((x * w) // ow + w // (2 * ow)) * 4 + 1 for x in range(ow)]  # green channel is close enough to brightness
+    vals = []
+    for y in range(oh):
+        row = min(h - 1, (y * h) // oh + h // (2 * oh)) * w * 4
+        vals.extend(pixels[row + x] for x in xs)
+    if sum(vals) / len(vals) < CAM_DARK:
+        return bytes((1, ow, oh))
+    lo, hi = min(vals), max(vals)
+    rng = max(hi - lo, 48)  # a flat scene stays flat instead of turning into noise
+    lv = [min(15, (v - lo) * 16 // rng) for v in vals]
+    packed = bytes((lv[i] << 4) | lv[i + 1] for i in range(0, len(lv), 2))
+    return bytes((0, ow, oh)) + zlib.compress(packed, 6)
+
+
+def cam_decode(p):
+    """packet -> (w, h, rgb bytes) or (w, h, None) when covered, or None for anything that isn't a valid picture
+    (the broker is public, so whatever arrives is checked strictly)."""
+    try:
+        if not 3 <= len(p) <= 8000:
+            return None
+        fl, w, h = p[0], p[1], p[2]
+        if (w, h) not in ((CAM_W, CAM_H), (CAM_H, CAM_W)):
+            return None
+        if fl & 1:
+            return w, h, None
+        d = zlib.decompressobj().decompress(bytes(p[3:]), w * h // 2 + 1)  # never inflate more than one picture
+        if len(d) != w * h // 2:
+            return None
+        return w, h, b"".join(CAM_PAL2[b] for b in d)
+    except Exception:
+        return None
+
+
+def cam_test_image(seed, now):
+    """A made-up camera picture for the debug bots: a bright blob drifting over a gradient, plus grain."""
+    w, h = 120, 160
+    t = now / 1000.0
+    bx, by = w / 2 + 35 * sin(t * 1.3 + len(seed)), h / 2 + 50 * sin(t * .9)
+    out = bytearray(w * h * 4)
+    i = 0
+    for y in range(h):
+        base = 40 + y * 60 // h
+        for x in range(w):
+            d2 = (x - bx) ** 2 + (y - by) ** 2
+            v = max(0, min(255, base + (150 if d2 < 400 else (60 if d2 < 1000 else 0)) + random.randint(-12, 12)))
+            out[i] = out[i + 1] = out[i + 2] = v
+            out[i + 3] = 255
+            i += 4
+    return bytes(out), (w, h)
+
+
+class CamView(FloatLayout):
+    """The monitor: a tiny picture blown up with hard pixels, scanlines, a blinking REC dot, a clock."""
+    def __init__(self, **k):
+        super().__init__(**k)
+        self.tex, self.blink = None, True
+        col = (.75, 1, .75, 1)
+
+        def lab(size=14, **kw):
+            lb = Label(font_size=sp(size), bold=True, color=col, size_hint=(None, None), **kw)
+            lb.bind(texture_size=lambda i, sz: setattr(i, "size", sz))
+            self.add_widget(lb)
+            return lb
+        self.rec, self.cam, self.clk = lab(text="REC"), lab(), lab()
+        self.msg = Label(font_size=sp(18), bold=True, color=col, halign="center", valign="middle")
+        self.msg.bind(size=lambda i, sz: setattr(i, "text_size", sz))
+        self.add_widget(self.msg)
+        self.bind(pos=self.redraw, size=self.redraw)
+
+    def set_rgb(self, w, h, rgb):
+        if self.tex is None or tuple(self.tex.size) != (w, h):
+            self.tex = Texture.create(size=(w, h), colorfmt="rgb")
+            self.tex.mag_filter = self.tex.min_filter = "nearest"  # chunky pixels, no smoothing
+            self.tex.flip_vertical()
+        self.tex.blit_buffer(rgb, colorfmt="rgb", bufferfmt="ubyte")
+        self.redraw()
+
+    def set_info(self, cam="", note="", blink=True):
+        self.cam.text, self.msg.text, self.blink = cam, note, blink
+        self.clk.text = time.strftime("%H:%M:%S")
+        self.redraw()
+
+    def redraw(self, *a):
+        c = self.canvas.before
+        c.clear()
+        self.rec.pos = (self.x + dp(34), self.top - dp(30))
+        self.cam.pos = (self.right - self.cam.width - dp(12), self.top - dp(30))
+        self.clk.pos = (self.x + dp(12), self.y + dp(10))
+        with c:
+            Color(.02, .05, .03, 1)
+            Rectangle(pos=self.pos, size=self.size)
+            if self.tex is not None:
+                tw, th = self.tex.size
+                k = min(self.width / tw, self.height / th)
+                w, h = tw * k, th * k
+                x, y = self.x + (self.width - w) / 2, self.y + (self.height - h) / 2
+                Color(1, 1, 1, 1)
+                Rectangle(texture=self.tex, pos=(x, y), size=(w, h))
+                Color(0, 0, 0, .25)  # scanlines
+                yy = y
+                while yy < y + h:
+                    Rectangle(pos=(x, yy), size=(w, dp(1.2)))
+                    yy += dp(4)
+            if self.blink:
+                Color(1, .15, .15, 1)
+                Ellipse(pos=(self.x + dp(14), self.top - dp(26)), size=(dp(14), dp(14)))
 
 
 def track_list():
@@ -837,6 +981,13 @@ class TagApp(App):
         self.vmic, self.vhear = "off", True  # voice chat: push-to-talk channel (off/team/all), hear others
         self.song_on, self.song_vol, self.voice_gain, self.tap_mode = True, 1.0, 2.5, False  # sound settings (saved)
         self._ptt_btns, self.ptt_hint = {}, None
+        self.cam_share = True  # let caught players watch my camera (only while they do); saved in settings
+        self._spec = None  # caught player: the open spectate screen {view, pop, target, got, dark, ping, why}
+        self._watchers = {}  # survivor: caught players watching me {id: last ask (host ms)}
+        self._bot_watch, self._bot_last = {}, {}  # host: debug bots whose (made-up) camera is being watched
+        self._cam_on, self._cam_pv, self._cam_ev, self._cam_hold = False, None, None, 0
+        self._cam_loop = False  # debug: my own camera is on and I'm watching it (camera test)
+        self.camnote = None
         self.load_settings()
         self.held = self._pending = False  # a Talk button is held down / a screen rebuild is waiting
         self.svc = None  # background service (music + notification timer) while a game is running
@@ -907,6 +1058,8 @@ class TagApp(App):
 
         def on_message(c, u, msg):
             try:
+                if "/cam/" in msg.topic:  # a live camera picture (binary, not JSON) of the player being watched
+                    return self.on_cam_raw(msg.topic.rsplit("/", 1)[-1], msg.payload)
                 m = json.loads(msg.payload)
                 kind = msg.topic.split("/")[-1]
                 if kind == "h" and self.host:
@@ -983,6 +1136,9 @@ class TagApp(App):
             return self.on_spos(m)
         if m.get("t") == "closed":  # the host left, so the room is gone
             return self.room_closed()
+        if m.get("t") == "watch" and self.host and ((self.S or {}).get("players", {}).get(m.get("to")) or {}).get("bot"):
+            self._bot_watch[m["to"]] = ms()  # debug: somebody watches a fake player; the host makes up its picture
+            return
         if m.get("to") != self.me:
             return
         if m["t"] == "pong":
@@ -1012,6 +1168,12 @@ class TagApp(App):
             self.on_dsig(m)
         elif m["t"] == "fpos":
             self.on_fpos(m)
+        elif m["t"] == "watch":
+            self.on_watch(m)
+        elif m["t"] == "wstat":
+            sp = self._spec
+            if sp and sp["target"] == m.get("from"):
+                sp["why"] = m.get("why")
 
     # ---------- radar (GPS) ----------
     def start_gps(self):
@@ -2230,7 +2392,7 @@ class TagApp(App):
         r.clear_widgets()
         self.net = L("", 11, MUTED, align="center")  # live connection line (host: "nobody can join" if it drops)
         r.add_widget(self.net)
-        self.timer = self.status = self.rad = self.kinfo = self.zone = self.pingbtn = None
+        self.timer = self.status = self.rad = self.kinfo = self.zone = self.pingbtn = self.camnote = None
         me = S["players"].get(self.me)
         if self._ph == "play" and S["phase"] != "play":  # round ended: close map/scanner popups
             for w in Window.children[:]:
@@ -2374,6 +2536,12 @@ class TagApp(App):
                          kind="good" if nk else "secondary", height=dp(48)))
         col.add_widget(L("You are only picked as the killer if everybody else also turns this on." if nk else
                          "Turn this on if you don't want to be the killer.", 14, MUTED))
+        cs = bool(self.cam_share)
+        col.add_widget(B("Camera sharing: ON" if cs else "Camera sharing: OFF", self.toggle_cam,
+                         kind="good" if cs else "secondary", height=dp(48)))
+        col.add_widget(L("Caught players can watch through your camera as a tiny, grainy picture, only while they are "
+                         "watching. Your camera is off the rest of the time, and nothing is sent if the phone is covered.",
+                         14, MUTED))
         col.add_widget(cap("Players (%d)" % len(S["players"])))
         for i, p in S["players"].items():
             row = Card(orientation="horizontal", fit=False, size_hint_y=None, height=dp(46),
@@ -2470,6 +2638,9 @@ class TagApp(App):
         r.add_widget(chip)
         self.zone = L("", 14, AMBER, bold=True, align="center")
         r.add_widget(self.zone)
+        if not killer and not me["down"]:  # shown while a caught player is watching through my camera
+            self.camnote = L("", 13, AMBER, bold=True, align="center")
+            r.add_widget(self.camnote)
         r.add_widget(self.roster(S))
         self.vstat = None
         if self.svc:  # voice chat runs inside the background service
@@ -2513,6 +2684,7 @@ class TagApp(App):
             for w in (L("You are down. Show this to a healer.", 15, MUTED, align="center"), box,
                       L(self.tok, 44, bold=True, align="center")):
                 r.add_widget(w)
+            r.add_widget(B("Spectate", self.spectate, kind="good", height=dp(56)))
             r.add_widget(Widget())
         else:
             r.add_widget(Widget())
@@ -2646,6 +2818,227 @@ class TagApp(App):
                 self.end_round("survivors", "host ended")
                 self.pub_state()
 
+    # ---------- spectator camera ----------
+    # A caught player taps Spectate, picks a live survivor and asks (watch, every 3 s) to see that phone's camera.
+    # Only then does that phone switch its camera on and publish ~2 tiny pictures a second on its own topic;
+    # 7 s after the last ask the camera goes off again. Nobody watching = no camera, no data.
+    def toggle_cam(self, *a):
+        self.cam_share = not self.cam_share
+        self.save_settings()
+        self.render()
+
+    def on_watch(self, m):
+        """Somebody asks to see my camera: only a caught survivor may, and only a live survivor in a running round shares."""
+        S, f = self.S, m.get("from")
+        me = S and S["phase"] == "play" and S["players"].get(self.me)
+        w = S and S["players"].get(f)
+        if not (me and w and me["role"] == "surv" and not me["down"] and w["role"] == "surv" and w["down"]):
+            return
+        if not self.cam_share or not HAVE_SCAN:
+            return self.pub("/m", {"t": "wstat", "to": f, "from": self.me, "why": "off" if not self.cam_share else "nocam"})
+        self._watchers[f] = ms()
+
+    def on_cam_raw(self, pid, payload):
+        """MQTT thread: decode a picture, then hand it to the UI thread."""
+        r = cam_decode(payload)
+        if r:
+            Clock.schedule_once(lambda dt: self.on_cam_frame(pid, r))
+
+    def on_cam_frame(self, pid, r):
+        sp = self._spec
+        if not sp or pid != sp["target"]:
+            return
+        w, h, rgb = r
+        sp["got"], sp["why"] = ms(), None
+        sp["dark"] = rgb is None
+        if rgb is None:
+            sp["view"].tex = None
+        else:
+            sp["view"].set_rgb(w, h, rgb)
+
+    def cam_frame(self, pixels, size):
+        """Camera thread: one picture from the hidden camera."""
+        code, c = self.code, self.c
+        if self._cam_on and code and c:
+            c.publish(PFX + code + "/cam/" + self.me, cam_encode(pixels, size), qos=0)
+
+    def cam_start(self):
+        if self._cam_on or not HAVE_SCAN:
+            return
+        self._cam_on = True
+        try:
+            pv = self._cam_pv = CamPreview(size_hint=(1, 1), disabled=True, opacity=0)  # never seen, never touched
+            pv.on_frame = self.cam_frame
+            Window.add_widget(pv, canvas="before")
+
+            def go(dt):
+                self._cam_ev = None
+                if self._cam_on and self._cam_pv is pv:
+                    try:
+                        pv.connect_camera(camera_id="back", enable_analyze_pixels=True, analyze_pixels_resolution=160,
+                                          enable_photo=False, enable_video=False, enable_zoom_gesture=False,
+                                          enable_focus_gesture=False)
+                    except Exception:
+                        print(traceback.format_exc(), flush=True)
+                        self.cam_stop()
+            self._cam_ev = Clock.schedule_once(go, .4)  # let the preview get a size before the camera connects
+        except Exception:
+            print(traceback.format_exc(), flush=True)
+            self.cam_stop()
+
+    def cam_stop(self):
+        self._cam_on = False
+        if self._cam_ev:
+            self._cam_ev.cancel()
+            self._cam_ev = None
+        pv, self._cam_pv = self._cam_pv, None
+        if pv is not None:
+            try:
+                pv.disconnect_camera()
+            except Exception:
+                pass
+            try:
+                Window.remove_widget(pv)
+            except Exception:
+                pass
+
+    def cam_tick(self):
+        """Runs 20 times a second: watch the camera on/off rules and keep the spectate screen alive."""
+        S, now = self.S, ms()
+        me = S and (S.get("players") or {}).get(self.me)
+        play = bool(S and me and S["phase"] == "play")
+        sp = self._spec
+        if sp and sp.get("loop"):  # debug camera test: watching myself, no rules apply
+            self.spec_show()
+        elif sp:  # I'm a caught player who is watching
+            if not play or not me["down"]:
+                sp["pop"].dismiss()
+            else:
+                if sp["target"] not in self.spec_targets():  # they went down or left: move on
+                    self.spec_pick(1)
+                if sp["target"] and now - sp["ping"] > 3000:
+                    sp["ping"] = now
+                    self.pub("/m", {"t": "watch", "to": sp["target"], "from": self.me})
+                self.spec_show()
+        # somebody watches me: camera on, otherwise off
+        pl = (S or {}).get("players") or {}
+        self._watchers = {k: t for k, t in self._watchers.items() if now - t <= CAM_WATCH_MS and (pl.get(k) or {}).get("down")}
+        want = bool(play and me["role"] == "surv" and not me["down"] and self.cam_share and self._watchers
+                    and not self._cam_hold) or (self._cam_loop and not self._cam_hold)
+        if want and not self._cam_on:
+            self.cam_start()
+        elif not want and self._cam_on:
+            self.cam_stop()
+        if self.camnote is not None and self.camnote.parent is not None:
+            t = "CAMERA LIVE: a caught player is watching you" if self._cam_on else ""
+            if self.camnote.text != t:
+                self.camnote.text = t
+        if self.host and S and self._bot_watch:
+            self.bot_cam_tick(S, now)
+
+    def bot_cam_tick(self, S, now):
+        """Host, debug: a made-up camera picture for each watched bot, through the same encode/publish path."""
+        for bid, t in list(self._bot_watch.items()):
+            p = S["players"].get(bid)
+            if now - t > CAM_WATCH_MS or not p or S["phase"] != "play" or p["role"] != "surv" or p["down"]:
+                del self._bot_watch[bid]
+            elif now - self._bot_last.get(bid, 0) >= 1000 // CAM_FPS and self.c and self.code:
+                self._bot_last[bid] = now
+                self.c.publish(PFX + self.code + "/cam/" + bid, cam_encode(*cam_test_image(bid, now)), qos=0)
+
+    def spec_targets(self):
+        S = self.S
+        return sorted(i for i, p in S["players"].items() if p["role"] == "surv" and not p["down"] and i != self.me) if S else []
+
+    def spectate(self, *a, loop=False):
+        """Open the spectate screen. loop=True (debug panel): watch my own camera, to test the whole chain alone."""
+        if self._spec or not self.code:
+            return
+        view = CamView()
+        sp = self._spec = {"view": view, "target": None, "got": 0, "dark": False, "ping": 0, "why": None, "loop": loop}
+        row = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(8))
+        row.add_widget(B("< Prev", lambda b: self.spec_pick(-1), kind="secondary"))
+        row.add_widget(B("Next >", lambda b: self.spec_pick(1), kind="secondary"))
+        row.add_widget(B("Close", lambda b: sp["pop"].dismiss(), kind="secondary"))
+        box = BoxLayout(orientation="vertical", spacing=dp(8))
+        box.add_widget(view)
+        box.add_widget(row)
+        pop = sp["pop"] = popup("Camera test: you" if loop else "Spectating", box, size_hint=(.96, .92))
+        pop.bind(on_dismiss=lambda *a: self.spec_close())
+        pop.open()
+        if loop:
+            self._cam_loop = True
+            sp["target"] = self.me
+            if not HAVE_SCAN:
+                sp["why"] = "nocam"
+            try:
+                self.c.subscribe(self.spec_topic(self.me), 0)  # my own pictures come back through the broker
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+            self.spec_show()
+        else:
+            self.spec_pick(1)
+
+    def spec_topic(self, pid):
+        return PFX + self.code + "/cam/" + pid
+
+    def spec_pick(self, step):
+        """Watch the next (or previous) live survivor."""
+        sp = self._spec
+        if not sp or sp.get("loop"):
+            return
+        ts = self.spec_targets()
+        cur = sp["target"]
+        new = (ts[(ts.index(cur) + step) % len(ts)] if cur in ts else ts[0]) if ts else None
+        if new != cur:
+            try:
+                if cur:
+                    self.c.unsubscribe(self.spec_topic(cur))
+                if new:
+                    self.c.subscribe(self.spec_topic(new), 0)
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+            sp.update(target=new, got=0, dark=False, ping=0, why=None)
+            sp["view"].tex = None
+        self.spec_show()
+
+    def spec_show(self):
+        sp, S = self._spec, self.S
+        if not sp or not S:
+            return
+        t, now = sp["target"], ms()
+        ts = self.spec_targets()
+        if not t:
+            note, cam = "NOBODY LEFT TO WATCH", ""
+        elif sp.get("loop"):
+            cam = "CAM TEST  YOU"
+            note = ("NO CAMERA ON THIS PHONE" if sp["why"] == "nocam" else "NO SIGNAL" if now - sp["got"] > 4000
+                    else "CAMERA COVERED\n(phone in a pocket?)" if sp["dark"] else "")
+            if note == "NO SIGNAL":
+                sp["view"].tex = None
+        else:
+            cam = "CAM %d/%d  %s" % (ts.index(t) + 1 if t in ts else 1, max(1, len(ts)), (S["players"].get(t) or {}).get("n", "?"))
+            if sp["why"] == "off":
+                note = "THIS PLAYER HAS CAMERA SHARING OFF"
+            elif sp["why"] == "nocam":
+                note = "NO CAMERA ON THIS PHONE"
+            elif now - sp["got"] > 4000:
+                note, sp["view"].tex = "NO SIGNAL", None
+            elif sp["dark"]:
+                note = "CAMERA COVERED\n(phone in a pocket?)"
+            else:
+                note = ""
+        sp["view"].set_info(cam, note, blink=int(now / 500) % 2 == 0)
+
+    def spec_close(self, *a):
+        sp, self._spec = self._spec, None
+        self._cam_loop = False  # (the camera itself is switched off by the next cam_tick)
+        if sp and sp["target"] and self.code:
+            try:
+                self.c.unsubscribe(self.spec_topic(sp["target"]))
+            except Exception:
+                pass
+
     # ---------- debug panel (host only, DEBUG_TOOLS) ----------
     def dbg(self, fn):
         """Wrap a debug action: run it on the host state under the lock, publish, redraw, refresh the panel."""
@@ -2744,6 +3137,13 @@ class TagApp(App):
             p["down"] = 0
         self.toks.clear()
 
+    def dbg_cam_loop(self):
+        """Switch my own camera on and watch it in the spectate screen: tests the camera, the pictures and the look."""
+        pop = getattr(self, "_dbg_pop", None)
+        if pop is not None and pop._window is not None:
+            pop.dismiss()
+        self.spectate(loop=True)
+
     def debug_panel(self, *a):
         pop = getattr(self, "_dbg_pop", None)
         if pop is not None and pop._window is not None:  # already open: just refresh it
@@ -2799,6 +3199,8 @@ class TagApp(App):
             elif play and i == self.me and p["role"] == "surv":
                 row.add_widget(sb("Revive" if p["down"] else "Down", d(lambda i=i: self.dbg_toggle_down(i))))
             box.add_widget(row)
+        box.add_widget(cap("Camera"))
+        box.add_widget(B("Spectate myself (camera test)", lambda b: self.dbg_cam_loop(), kind="secondary", height=dp(46)))
         if not play:
             box.add_widget(cap("Fake players"))
             two(act("Add 1 bot", lambda: self.dbg_add_bots(1)), act("Add 3 bots", lambda: self.dbg_add_bots(3)))
@@ -2967,6 +3369,10 @@ class TagApp(App):
         Clock.unschedule(self.join_timeout)
         Clock.unschedule(self.rejoin)
         self.stop_preview()
+        self.spec_close()
+        self.cam_stop()
+        self._watchers.clear()
+        self._bot_watch.clear()
         with self.lock:
             try:
                 self.c.unsubscribe([PFX + self.code + t for t in ("/state", "/m", "/h")])
@@ -3032,6 +3438,7 @@ class TagApp(App):
                 self.type_code("Camera failed (%s). Type the code instead." % type(e).__name__)
 
         def cleanup(*a):  # runs however the popup closes: release the camera and switch the torch off
+            self._cam_hold = max(0, self._cam_hold - 1)
             try:
                 if st["torch"]:
                     pv.flash("off")
@@ -3041,6 +3448,7 @@ class TagApp(App):
                 pv.disconnect_camera()
             except Exception:
                 pass
+        self._cam_hold += 1  # the spectator camera steps aside while the scanner uses the camera
         pv.on_code = got
         tbtn.bind(on_release=torch)
         row = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(8))
@@ -3459,6 +3867,10 @@ class TagApp(App):
                 t, c = "server: connecting... (no connection yet)", AMBER
             if self.net.text != t:
                 self.net.text, self.net.color = t, c
+        try:
+            self.cam_tick()
+        except Exception:  # the spectator camera must never take the game down
+            print(traceback.format_exc(), flush=True)
         S = self.S
         if not S:
             return
@@ -3663,6 +4075,7 @@ class TagApp(App):
             self.voice_gain = max(0.0, min(5.0, float(d.get("voice_gain", 2.5))))
             self.vhear = bool(d.get("hear", True))
             self.tap_mode = bool(d.get("tap_mode", False))
+            self.cam_share = bool(d.get("cam_share", True))
         except Exception:
             pass  # first run, or an unreadable file: keep the defaults
 
@@ -3671,7 +4084,7 @@ class TagApp(App):
             p = os.path.join(self.user_data_dir, "settings.json")
             with open(p + ".tmp", "w") as f:
                 json.dump({"song_on": self.song_on, "song_vol": self.song_vol, "voice_gain": self.voice_gain,
-                           "hear": self.vhear, "tap_mode": self.tap_mode}, f)
+                           "hear": self.vhear, "tap_mode": self.tap_mode, "cam_share": self.cam_share}, f)
             os.replace(p + ".tmp", p)
         except Exception:
             print(traceback.format_exc(), flush=True)
