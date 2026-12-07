@@ -101,14 +101,17 @@ GEN_FIX_MAX_AGE = 5000  # ms: a GPS fix older than this can't prove you are on t
 GEN_GPS_SLACK = 5  # metres of benefit of the doubt when the GPS reports it is inaccurate (0 = strict 10 m circle)
 CAM_W, CAM_H = 128, 96  # spectator camera: one picture is this many pixels (a portrait phone sends 96 x 128)
 CAM_FPS = 6  # pictures per second (while the scene moves; a still scene sends about 1 per second, see CAM_KEEP_MS)
-CAM_Q = (58, 46, 36, 28, 20, 14)  # JPEG quality steps, best first: each picture uses the best one that fits in CAM_MAX
-CAM_MAX = 1200  # target bytes per picture (the worst case; a calm scene is usually 600-1000)
+CAM_Q = (40, 32, 26, 20, 15, 11)  # JPEG quality steps, best first (low on purpose: blocky = old camera): the best one that fits in CAM_MAX is used
+CAM_MAX = 900  # target bytes per picture (the worst case; a calm scene is usually 500-800)
+CAM_SAT = .45  # found-footage look: colour kept (1 = full colour, 0 = black and white)
+CAM_TINT = (1.0, .96, .78)  # ...faded yellow-green cast (red, green, blue multipliers)
+CAM_FADE = 22  # ...raised blacks (0 = deep blacks): the picture looks washed out like an old tape
 CAM_LIGHT = 108  # auto exposure: the darker areas are lifted until the scene's shadows sit around this brightness (0-255)
 CAM_GAIN = 8  # ...but never by more than this factor (a dark room is mostly sensor noise)
 CAM_KEEP_MS = 1000  # a picture that has not changed is only resent this often
 CAM_STILL = 2.0  # "has not changed" = a 16 x 12 thumbnail moved less than this on average (0-255)
-CAM_DARK = 6  # average brightness (0-255) below this = phone in a pocket / covered (lower = less touchy)
-CAM_DARK_FRAMES = 3  # ...and it must stay that dark for this many pictures in a row (1.5 s) before "covered" is sent
+CAM_DARK = 3  # average brightness (0-255) below this = phone in a pocket / covered (lower = less touchy)
+CAM_DARK_FRAMES = 14  # ...and it must stay that dark for this many pictures in a row (about 2.5 s) before "covered" is sent
 CAM_WATCH_MS = 7000  # a watcher asks again every 3 s; the camera switches itself off this long after the last ask
 GPS_KEEP_MS = 15000  # a clearly worse fix (Wi-Fi/cell) can't replace a good GPS fix younger than this
 GPS_MIN_TIME = 1000  # ms between GPS fixes (was 2000: the 1 second "come back" window needs faster fixes)
@@ -518,6 +521,15 @@ def _cam_lut(g):
     return _CAM_LUT[k]
 
 
+_CAM_TAPE = [min(255, int(CAM_FADE + v * (255 - CAM_FADE) / 255 * m + .5)) for m in CAM_TINT for v in range(256)]
+
+
+def _cam_tape(im):
+    """The found-footage look, done before sending (and it makes the picture smaller too): washed-out colour, faded
+    blacks, a yellow-green cast. The grain, shake, ghosting and glitches are added by the viewer, which costs no bytes."""
+    return CamImg.blend(im.convert("L").convert("RGB"), im, CAM_SAT).point(_CAM_TAPE)
+
+
 def _cam_encode_jpg(pixels, size, dark_ok, info, st):
     w, h = size
     ow, oh = (CAM_W, CAM_H) if w >= h else (CAM_H, CAM_W)
@@ -548,6 +560,7 @@ def _cam_encode_jpg(pixels, size, dark_ok, info, st):
         st["g"] = g
     if g > 1.05:
         im = im.point(_cam_lut(g))
+    im = _cam_tape(im)
     if st is not None:  # same picture as the last one sent? then say nothing (the screen keeps the old one)
         th = im.resize((16, 12) if ow >= oh else (12, 16), _CAM_BOX).tobytes()
         old = st.get("th")
@@ -654,7 +667,8 @@ def _cam_selftest():
             return False
         r = _cam_decode_jpg(_cam_encode_jpg(bytes((90, 120, 150, 255)) * (160 * 120), (160, 120), True, None, None))
         c = r[2][(60 * CAM_W + 64) * 3:][:3]
-        return r[:2] == (CAM_W, CAM_H) and all(abs(c[i] - (90, 120, 150)[i]) < 14 for i in range(3))
+        e = _cam_tape(CamImg.new("RGB", (1, 1), (90, 120, 150))).getpixel((0, 0))  # what the look turns that colour into
+        return r[:2] == (CAM_W, CAM_H) and all(abs(c[i] - e[i]) < 14 for i in range(3))
     except Exception:
         print(traceback.format_exc(), flush=True)
         return False
@@ -681,10 +695,30 @@ def cam_test_image(seed, now):
 
 
 class CamView(FloatLayout):
-    """The monitor: a small colour picture blown up, scanlines, a blinking REC dot, a clock."""
+    """The monitor: a small picture blown up and made to look like found footage: film grain, hand shake, ghosting,
+    a dark vignette, now and then a tracking glitch, a slow rolling bar, static when there's no signal, scanlines,
+    a blinking REC dot and a clock. All of it is drawn here, so it costs no network bytes."""
     def __init__(self, **k):
         super().__init__(**k)
-        self.tex, self.blink = None, True
+        self.tex, self.blink, self.glitch = None, True, None
+        self.noise = self.vig = None
+        try:
+            self.noise = Texture.create(size=(64, 64), colorfmt="luminance")
+            self.noise.blit_buffer(bytes(random.getrandbits(8) for _ in range(64 * 64)), colorfmt="luminance", bufferfmt="ubyte")
+            self.noise.wrap = "repeat"
+            self.noise.mag_filter = self.noise.min_filter = "nearest"
+            vw, vh, buf = 32, 24, bytearray()  # vignette: transparent in the middle, dark in the corners
+            for j in range(vh):
+                for i in range(vw):
+                    dx, dy = (i + .5) / vw * 2 - 1, (j + .5) / vh * 2 - 1
+                    d = (dx * dx + dy * dy) / 2
+                    buf += bytes((0, 0, 0, int(255 * .8 * d * d)))
+            self.vig = Texture.create(size=(vw, vh), colorfmt="rgba")
+            self.vig.blit_buffer(bytes(buf), colorfmt="rgba", bufferfmt="ubyte")
+            self.vig.mag_filter = self.vig.min_filter = "linear"
+        except Exception:  # the effects are optional: the picture itself must always work
+            print(traceback.format_exc(), flush=True)
+            self.noise = self.vig = None
         col = (.75, 1, .75, 1)
 
         def lab(size=14, **kw):
@@ -711,22 +745,64 @@ class CamView(FloatLayout):
         self.clk.text = time.strftime("%H:%M:%S")
         self.redraw()
 
+    def grain(self, x, y, w, h, a):
+        """Film grain / static: the noise tile, tiled over the area and moved to a random spot every time."""
+        if self.noise is None:
+            return
+        g, u, v = dp(2.2) * 64, random.random(), random.random()
+        Color(1, 1, 1, a)
+        Rectangle(texture=self.noise, pos=(x, y), size=(w, h), tex_coords=(u, v, u + w / g, v, u + w / g, v + h / g, u, v + h / g))
+
+    def band(self, x, y, w, h, f0, f1, du):
+        """The picture's strip from f0 to f1 (0 = bottom, 1 = top), pushed sideways by du (a share of the width)."""
+        t = self.tex.tex_coords  # corners: bottom-left, bottom-right, top-right, top-left
+        lo = [t[0] + (t[6] - t[0]) * f0, t[1] + (t[7] - t[1]) * f0, t[2] + (t[4] - t[2]) * f0, t[3] + (t[5] - t[3]) * f0]
+        hi = [t[0] + (t[6] - t[0]) * f1, t[1] + (t[7] - t[1]) * f1, t[2] + (t[4] - t[2]) * f1, t[3] + (t[5] - t[3]) * f1]
+        s = (t[2] - t[0]) * du
+        Rectangle(texture=self.tex, pos=(x, y + h * f0), size=(w, h * (f1 - f0)),
+                  tex_coords=(lo[0] + s, lo[1], lo[2] + s, lo[3], hi[2] + s, hi[3], hi[0] + s, hi[1]))
+
     def redraw(self, *a):
         c = self.canvas.before
         c.clear()
         self.rec.pos = (self.x + dp(34), self.top - dp(30))
         self.cam.pos = (self.right - self.cam.width - dp(12), self.top - dp(30))
         self.clk.pos = (self.x + dp(12), self.y + dp(10))
+        now = time.time()
         with c:
             Color(.02, .05, .03, 1)
             Rectangle(pos=self.pos, size=self.size)
-            if self.tex is not None:
+            if self.tex is None:
+                self.grain(self.x, self.y, self.width, self.height, .32)  # no picture: static
+            else:
                 tw, th = self.tex.size
                 k = min(self.width / tw, self.height / th)
                 w, h = tw * k, th * k
                 x, y = self.x + (self.width - w) / 2, self.y + (self.height - h) / 2
-                Color(1, 1, 1, 1)
-                Rectangle(texture=self.tex, pos=(x, y), size=(w, h))
+                sx = sin(now * 1.9) * dp(1.4) + (random.random() - .5) * dp(.9)  # hand shake
+                sy = sin(now * 1.3 + 1) * dp(1.1) + (random.random() - .5) * dp(.9)
+                b = .88 + .12 * random.random()  # exposure flicker
+                Color(b, b, b, 1)
+                Rectangle(texture=self.tex, pos=(x + sx, y + sy), size=(w, h))
+                Color(1, 1, 1, .17)  # ghost: a faint copy beside the picture, like a smeared tape
+                Rectangle(texture=self.tex, pos=(x + sx + dp(2.6), y + sy), size=(w, h))
+                if self.glitch and now > self.glitch[0]:
+                    self.glitch = None
+                elif not self.glitch and random.random() < .008:  # about every 4 s: a tracking glitch for a moment
+                    f0 = random.random() * .8
+                    self.glitch = (now + .12 + random.random() * .2, f0, f0 + .06 + random.random() * .14, (random.random() - .5) * .18)
+                if self.glitch:
+                    _, f0, f1, du = self.glitch
+                    Color(b, b, b, 1)
+                    self.band(x + sx, y + sy, w, h, f0, min(1, f1), du)
+                    self.grain(x, y + h * f0, w, h * (min(1, f1) - f0), .5)
+                bar = (now % 6) / 6  # slow bright bar rolling down the picture
+                Color(1, 1, 1, .045)
+                Rectangle(pos=(x, y + (h - h * .16) * (1 - bar)), size=(w, h * .16))
+                self.grain(x, y, w, h, .1)
+                if self.vig is not None:
+                    Color(1, 1, 1, 1)
+                    Rectangle(texture=self.vig, pos=(x, y), size=(w, h))
                 Color(0, 0, 0, .14)  # scanlines (light, so the colours stay clean)
                 yy = y
                 while yy < y + h:
