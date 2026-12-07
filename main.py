@@ -1272,6 +1272,7 @@ class TagApp(App):
         self._gps_coarse = False  # location permission is "approximate" only (no ACCESS_FINE_LOCATION)
         self._gps_t0 = self._gps_kick = 0  # when GPS (re)started / last watchdog restart (local ms)
         self._gps_native_ls = None  # keeps the native location listener alive
+        self._gps_errs = []  # last few GPS start-up problems, shown on screen (logcat is not always at hand)
         self.kpos = None  # latest killer-distance reading (survivors)
         self._down_seen, self._lm_seen, self._ndeaths, self._dc_init = set(), False, 0, False  # death sound bookkeeping
         self.pings = []  # killer: this match's survivor pings [{n, t, pts:[{id, n, la, lo, down}]}]
@@ -1736,8 +1737,9 @@ class TagApp(App):
             gps.start(minTime=GPS_MIN_TIME, minDistance=0)
             self.gps_ok = True
             print("GPS: started (precise permission: %s)" % (not self._gps_coarse), flush=True)
-        except Exception:  # radar just stays off; the game still works
+        except Exception as _e:  # radar just stays off; the game still works
             print(traceback.format_exc(), flush=True)
+            self._gps_err("plyer start: %s: %s" % (type(_e).__name__, _e))
             self.gps_ok = self._gps_on = False
             return
         self._gps_native()
@@ -1750,7 +1752,8 @@ class TagApp(App):
         try:
             from jnius import autoclass, PythonJavaClass, java_method
             from android.runnable import run_on_ui_thread
-        except Exception:  # not on Android
+        except Exception as e:  # not on Android
+            self._gps_err("native GPS unavailable: %s" % str(e)[:70])
             return
         try:
             outer = self
@@ -1796,9 +1799,31 @@ class TagApp(App):
                         lm.requestLocationUpdates(prov, int(GPS_MIN_TIME), 0.0, ls)
                     except Exception as e:
                         print("GPS provider %s skipped: %s" % (prov, e), flush=True)
+                        outer._gps_err("%s provider: %s" % (prov, str(e)[:70]))
             register()
         except Exception:
             print(traceback.format_exc(), flush=True)
+
+    def _gps_err(self, msg):
+        if msg not in self._gps_errs:
+            self._gps_errs = (self._gps_errs + [msg])[-3:]
+
+    def gps_line(self):
+        """One readable line about the phone's GPS state, for the lobby and the play-area map."""
+        try:
+            from android.permissions import Permission, check_permission
+            perm = ("precise" if check_permission(Permission.ACCESS_FINE_LOCATION) else
+                    "approximate only" if check_permission(Permission.ACCESS_COARSE_LOCATION) else "NOT GRANTED")
+        except Exception:
+            perm = "n/a"
+        if self.fix:
+            age = int((ms() - self.fix[3]) / 1000)
+            st = "fix OK, accuracy %s m, %ds ago" % (int(self.fix[2]) if self.fix[2] else "?", age)
+        elif self.gps_ok:
+            st = "started, no fix yet (%ds)" % ((ms() - self._gps_t0) / 1000)
+        else:
+            st = "not started"
+        return "GPS: %s | permission: %s%s" % (st, perm, ("\n" + "\n".join(self._gps_errs)) if self._gps_errs else "")
 
     def _gps_restart(self):
         """Register the location listeners again (permission changed, or no fix arrives)."""
@@ -3006,6 +3031,7 @@ class TagApp(App):
                 self.send(t="trk", lm=self.lm)
         a = S.get("area")
         col.add_widget(cap("Play area"))
+        col.add_widget(L(self.gps_line(), 12, MUTED))
         col.add_widget(L(("%d m radius, set by the host" % a["r"]) if a else "Not set - no boundary", 14, MUTED))
         if self.host:
             col.add_widget(B("Set play area on map", self.pick_area, kind="secondary"))
@@ -4354,6 +4380,19 @@ class TagApp(App):
                   spin, row):
             box.add_widget(w)
         pop = popup("Play area", box, size_hint=(.96, .94))
+        gl = L(self.gps_line(), 12, AMBER, align="center")
+        box.add_widget(gl, index=2)  # between the radius spinner and the tile-check line
+        cen = {"done": bool(cur or self.fresh_fix())}
+
+        def watch(dt):
+            gl.text = self.gps_line()
+            f = self.fresh_fix()
+            if f and not cen["done"]:  # the first fix arrived after the map opened: go there
+                cen["done"] = True
+                mv.center_on(f[0], f[1])
+                mv.zoom = 17
+        ev = Clock.schedule_interval(watch, 1)
+        pop.bind(on_dismiss=lambda *x: ev.cancel())
         pop.open()
 
     # ---------- timers + audio ----------
