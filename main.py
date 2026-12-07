@@ -100,7 +100,8 @@ GEN_FIX_MAX_AGE = 5000  # ms: a GPS fix older than this can't prove you are on t
 GEN_GPS_SLACK = 5  # metres of benefit of the doubt when the GPS reports it is inaccurate (0 = strict 10 m circle)
 CAM_W, CAM_H = 80, 60  # spectator camera: one picture is this many pixels (a portrait phone sends 60 x 80)
 CAM_FPS = 2  # pictures per second
-CAM_DARK = 14  # average brightness (0-255) below this = phone in a pocket / covered: only a "covered" note is sent
+CAM_DARK = 6  # average brightness (0-255) below this = phone in a pocket / covered (lower = less touchy)
+CAM_DARK_FRAMES = 3  # ...and it must stay that dark for this many pictures in a row (1.5 s) before "covered" is sent
 CAM_WATCH_MS = 7000  # a watcher asks again every 3 s; the camera switches itself off this long after the last ask
 GPS_KEEP_MS = 15000  # a clearly worse fix (Wi-Fi/cell) can't replace a good GPS fix younger than this
 GPS_MIN_TIME = 1000  # ms between GPS fixes (was 2000: the 1 second "come back" window needs faster fixes)
@@ -476,8 +477,9 @@ CAM_PAL3 = [_cam_palette(l) for l in range(16)]
 CAM_PAL2 = [CAM_PAL3[b >> 4] + CAM_PAL3[b & 15] for b in range(256)]  # one packed byte = two pixels
 
 
-def cam_encode(pixels, size):
-    """RGBA bytes of any size -> packet. Byte 0 = flags (1 = covered), bytes 1-2 = width, height."""
+def cam_encode(pixels, size, dark_ok=True, info=None):
+    """RGBA bytes of any size -> packet. Byte 0 = flags (1 = covered), bytes 1-2 = width, height.
+    dark_ok=False sends the (dark) picture anyway instead of a "covered" note; info["dark"] reports whether it was dark."""
     w, h = size
     ow, oh = (CAM_W, CAM_H) if w >= h else (CAM_H, CAM_W)
     xs = [((x * w) // ow + w // (2 * ow)) * 4 + 1 for x in range(ow)]  # green channel is close enough to brightness
@@ -485,7 +487,10 @@ def cam_encode(pixels, size):
     for y in range(oh):
         row = min(h - 1, (y * h) // oh + h // (2 * oh)) * w * 4
         vals.extend(pixels[row + x] for x in xs)
-    if sum(vals) / len(vals) < CAM_DARK:
+    dark = sum(vals) / len(vals) < CAM_DARK
+    if info is not None:
+        info["dark"] = dark
+    if dark and dark_ok:
         return bytes((1, ow, oh))
     lo, hi = min(vals), max(vals)
     rng = max(hi - lo, 48)  # a flat scene stays flat instead of turning into noise
@@ -986,6 +991,7 @@ class TagApp(App):
         self._watchers = {}  # survivor: caught players watching me {id: last ask (host ms)}
         self._bot_watch, self._bot_last = {}, {}  # host: debug bots whose (made-up) camera is being watched
         self._cam_on, self._cam_pv, self._cam_ev, self._cam_hold = False, None, None, 0
+        self._dark_n = 0  # pictures in a row that were dark
         self._cam_loop = False  # debug: my own camera is on and I'm watching it (camera test)
         self.camnote = None
         self.load_settings()
@@ -2848,24 +2854,46 @@ class TagApp(App):
         sp = self._spec
         if not sp or pid != sp["target"]:
             return
-        w, h, rgb = r
         sp["got"], sp["why"] = ms(), None
+        sp["q"].append(r)  # shown by spec_play on a fixed beat, so network jitter doesn't show
+        del sp["q"][:-6]
+
+    def spec_play(self, sp, now):
+        """Jitter buffer: show the pictures on a fixed beat (one every 1/CAM_FPS s) however unevenly they arrive.
+        Playing starts once two are waiting (a one-picture cushion); if the queue runs dry it re-buffers."""
+        q = sp["q"]
+        if sp["buf"]:
+            if len(q) < 2:
+                return
+            sp["buf"], sp["next"] = False, now
+        if now < sp["next"]:
+            return
+        if not q:
+            sp["buf"] = True
+            return
+        del q[:-3]  # fell far behind: skip the oldest so the delay never builds up
+        w, h, rgb = q.pop(0)
         sp["dark"] = rgb is None
         if rgb is None:
             sp["view"].tex = None
         else:
             sp["view"].set_rgb(w, h, rgb)
+        sp["next"] += 1000 // CAM_FPS
 
     def cam_frame(self, pixels, size):
         """Camera thread: one picture from the hidden camera."""
         code, c = self.code, self.c
         if self._cam_on and code and c:
-            c.publish(PFX + code + "/cam/" + self.me, cam_encode(pixels, size), qos=0)
+            info = {}
+            # a dim room or a hand passing over the lens is not a pocket: only call it "covered" after a few dark pictures
+            pkt = cam_encode(pixels, size, self._dark_n >= CAM_DARK_FRAMES, info)
+            self._dark_n = self._dark_n + 1 if info.get("dark") else 0
+            c.publish(PFX + code + "/cam/" + self.me, pkt, qos=0)
 
     def cam_start(self):
         if self._cam_on or not HAVE_SCAN:
             return
-        self._cam_on = True
+        self._cam_on, self._dark_n = True, 0
         try:
             pv = self._cam_pv = CamPreview(size_hint=(1, 1), disabled=True, opacity=0)  # never seen, never touched
             pv.on_frame = self.cam_frame
@@ -2909,6 +2937,7 @@ class TagApp(App):
         play = bool(S and me and S["phase"] == "play")
         sp = self._spec
         if sp and sp.get("loop"):  # debug camera test: watching myself, no rules apply
+            self.spec_play(sp, now)
             self.spec_show()
         elif sp:  # I'm a caught player who is watching
             if not play or not me["down"]:
@@ -2919,6 +2948,7 @@ class TagApp(App):
                 if sp["target"] and now - sp["ping"] > 3000:
                     sp["ping"] = now
                     self.pub("/m", {"t": "watch", "to": sp["target"], "from": self.me})
+                self.spec_play(sp, now)
                 self.spec_show()
         # somebody watches me: camera on, otherwise off
         pl = (S or {}).get("players") or {}
@@ -2955,7 +2985,8 @@ class TagApp(App):
         if self._spec or not self.code:
             return
         view = CamView()
-        sp = self._spec = {"view": view, "target": None, "got": 0, "dark": False, "ping": 0, "why": None, "loop": loop}
+        sp = self._spec = {"view": view, "target": None, "got": 0, "dark": False, "ping": 0, "why": None, "loop": loop,
+                                 "q": [], "next": 0, "buf": True}
         row = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(8))
         row.add_widget(B("< Prev", lambda b: self.spec_pick(-1), kind="secondary"))
         row.add_widget(B("Next >", lambda b: self.spec_pick(1), kind="secondary"))
@@ -2998,7 +3029,7 @@ class TagApp(App):
                     self.c.subscribe(self.spec_topic(new), 0)
             except Exception:
                 print(traceback.format_exc(), flush=True)
-            sp.update(target=new, got=0, dark=False, ping=0, why=None)
+            sp.update(target=new, got=0, dark=False, ping=0, why=None, q=[], next=0, buf=True)
             sp["view"].tex = None
         self.spec_show()
 
