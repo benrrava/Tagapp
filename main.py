@@ -97,6 +97,7 @@ GEN_SPEED = 210  # needle speed, degrees per second
 GEN_FIX_MAX_AGE = 5000  # ms: a GPS fix older than this can't prove you are on the spot
 GEN_GPS_SLACK = 5  # metres of benefit of the doubt when the GPS reports it is inaccurate (0 = strict 10 m circle)
 GPS_MIN_TIME = 1000  # ms between GPS fixes (was 2000: the 1 second "come back" window needs faster fixes)
+DEBUG_TOOLS = True  # host-only "Debug" panel (fake players, force start/end...). Set to False for a release build.
 DOWN_RANGE = 60  # metres: "I'm caught" is only accepted if the killer is this close (guards against stray presses)
 CHECK_TIMEOUT = 8000  # ms to wait for the killer's phone to answer a distance check
 TRACK_MS = 10000  # tracker: how long the killer shows up live
@@ -1905,6 +1906,8 @@ class TagApp(App):
             else:
                 S["sreq"] = None
             return
+        if S["players"][kid].get("bot"):  # debug: a fake killer has no phone to answer, so the check passes at once
+            return self.apply_check({"kind": kind, "id": i, "at": ms()}, None)
         self._chk_seq += 1
         self._chk[self._chk_seq] = {"kind": kind, "id": i, "at": ms()}
         self.pub("/m", {"t": "chk", "to": kid, "q": self._chk_seq, "la": m.get("la"), "lo": m.get("lo")})
@@ -2087,13 +2090,13 @@ class TagApp(App):
             except Exception:
                 print(traceback.format_exc(), flush=True)
 
-    def _start(self):
+    def _start(self, killer=None):
         S = self.S
         if len(S["players"]) < 2:
             return
         # the killer is picked among the players who didn't opt out; only if everybody opted out is it picked among all
         willing = [i for i, p in S["players"].items() if not p.get("nk")]
-        k = random.choice(willing or list(S["players"]))
+        k = killer if killer in S["players"] else random.choice(willing or list(S["players"]))  # (killer: debug panel)
         S["lm_track"] = S["players"][k].get("lm") or default_lastman()
         for i, p in S["players"].items():
             p["role"] = "killer" if i == k else "surv"
@@ -2243,6 +2246,8 @@ class TagApp(App):
         bar = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(8))
         bar.add_widget(B("Leave room", self.ask_leave, kind="secondary", size_hint_x=None, width=dp(130),
                          height=dp(40)))
+        if DEBUG_TOOLS and self.host:
+            bar.add_widget(B("Debug", self.debug_panel, kind="secondary", size_hint_x=None, width=dp(84), height=dp(40)))
         bar.add_widget(L(title, 12, color, bold=True, align="right", fill=True))
         return bar
 
@@ -2631,6 +2636,187 @@ class TagApp(App):
             if self.S and self.S["phase"] == "play":
                 self.end_round("survivors", "host ended")
                 self.pub_state()
+
+    # ---------- debug panel (host only, DEBUG_TOOLS) ----------
+    def dbg(self, fn):
+        """Wrap a debug action: run it on the host state under the lock, publish, redraw, refresh the panel."""
+        def run(*a):
+            try:
+                with self.lock:
+                    if self.S and self.host:
+                        fn()
+                        self.pub_state()
+            except Exception:
+                show_error(traceback.format_exc())
+            self.render()
+            self.dbg_fill()
+        return run
+
+    def dbg_add_bots(self, n=1):
+        S = self.S
+        for _ in range(n):
+            k = 1
+            while "bot%d" % k in S["players"]:
+                k += 1
+            S["players"]["bot%d" % k] = {"n": "Bot%d" % k, "cls": "survivor", "role": "surv", "down": 0, "used": 0,
+                                         "lm": None, "nk": 0, "bot": 1}
+
+    def dbg_bots(self):
+        return [i for i, p in self.S["players"].items() if p.get("bot")]
+
+    def dbg_start(self, who):
+        """Start the game from the panel. who: 'random', 'killer' (you) or 'survivor' (a fake player is the killer)."""
+        S = self.S
+        if S["phase"] != "lobby":
+            return
+        if who == "killer":
+            while len(S["players"]) < 2:
+                self.dbg_add_bots()
+            self._start(self.me)
+        elif who == "survivor":
+            if not self.dbg_bots():
+                self.dbg_add_bots()
+            self._start(self.dbg_bots()[0])
+        else:
+            while len(S["players"]) < 2:
+                self.dbg_add_bots()
+            self._start()
+
+    def dbg_cycle_class(self, i):
+        S = self.S
+        p = S["players"].get(i)
+        if not p or S["phase"] != "lobby":
+            return
+        ok = [c for c in CLASSES if c == p["cls"] or class_ok(S, i, c)]
+        p["cls"] = ok[(ok.index(p["cls"]) + 1) % len(ok)]
+        self.enforce_limits()
+
+    def dbg_toggle_down(self, i):
+        S = self.S
+        p = S["players"].get(i)
+        if not p or S["phase"] != "play" or p["role"] != "surv":
+            return
+        if p["down"]:
+            p["down"] = 0
+            self.toks.pop(i, None)
+        else:
+            self.do_down(i)
+        self.check()
+
+    def dbg_repair(self, full):
+        S = self.S
+        me = S["players"].get(self.me)
+        if S["phase"] != "play" or not me:
+            return
+        for gi, g in enumerate(gens_on(S)):
+            for _ in range(GEN_STEPS if full else 1):
+                self.gen_progress(me, gi)
+
+    def dbg_end(self, win):
+        if self.S["phase"] == "play":
+            self.end_round(win, "debug")
+
+    def dbg_time(self, what):
+        S = self.S
+        if S["phase"] != "play":
+            return
+        if what == "release":
+            S["rel"] = min(S["rel"], ms())
+        elif what == "end30":
+            S["end"] = ms() + 30000
+        elif what == "stun":
+            S["stun"] = {"until": max(ms(), (S.get("stun") or {}).get("until", 0)) + STUN_MS, "by": "Debug"}
+        elif what == "abilities":
+            for p in S["players"].values():
+                p["used"] = 0
+
+    def dbg_revive_all(self):
+        for p in self.S["players"].values():
+            p["down"] = 0
+        self.toks.clear()
+
+    def debug_panel(self, *a):
+        pop = getattr(self, "_dbg_pop", None)
+        if pop is not None and pop._window is not None:  # already open: just refresh it
+            return self.dbg_fill()
+        self._dbg_box = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(8), padding=[dp(4), dp(4)])
+        self._dbg_box.bind(minimum_height=self._dbg_box.setter("height"))
+        sv = scroller()
+        sv.add_widget(self._dbg_box)
+        col = BoxLayout(orientation="vertical", spacing=dp(8))
+        col.add_widget(sv)
+        col.add_widget(B("Close", lambda b: pop.dismiss(), kind="secondary", height=dp(48)))
+        pop = self._dbg_pop = popup("Debug panel", col, size_hint=(.96, .92))
+        self.dbg_fill()
+        pop.open()
+
+    def dbg_fill(self):
+        box = getattr(self, "_dbg_box", None)
+        S = self.S
+        if box is None or not S or not self.host:
+            return
+        box.clear_widgets()
+        play, d = S["phase"] == "play", self.dbg
+
+        def sb(text, cb, w=64, kind="secondary"):  # a small button for the player rows
+            b = B(text, cb, kind=kind, size_hint_x=None, width=dp(w), height=dp(38))
+            b.font_size = sp(12)
+            return b
+
+        def act(text, fn, kind="secondary"):
+            return B(text, d(fn), kind=kind, height=dp(46))
+
+        def two(a, b):
+            row = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(8))
+            row.add_widget(a)
+            row.add_widget(b)
+            box.add_widget(row)
+
+        box.add_widget(L("Phase: %s   Players: %d   Generators placed: %d of %d" % (
+            S["phase"], len(S["players"]), len(S.get("gens") or []), int(S.get("ngen") or 0)), 13, MUTED))
+        box.add_widget(cap("Players"))
+        for i, p in S["players"].items():
+            row = Card(orientation="horizontal", fit=False, size_hint_y=None, height=dp(52), padding=[dp(10), 0],
+                       spacing=dp(6))
+            tag = ("KILLER" if p["role"] == "killer" else ("DOWN %s" % self.toks.get(i, "") if p["down"] else "alive")) \
+                if play else ""
+            row.add_widget(L("%s%s\n%s %s" % (p["n"], " (you)" if i == self.me else "", p["cls"], tag), 12, fill=True))
+            if p.get("bot"):
+                if play and p["role"] == "surv":
+                    row.add_widget(sb("Revive" if p["down"] else "Down", d(lambda i=i: self.dbg_toggle_down(i))))
+                if not play:
+                    row.add_widget(sb("Class", d(lambda i=i: self.dbg_cycle_class(i))))
+                row.add_widget(sb("Remove", d(lambda i=i: self.drop(i)), 70))
+            elif play and i == self.me and p["role"] == "surv":
+                row.add_widget(sb("Revive" if p["down"] else "Down", d(lambda i=i: self.dbg_toggle_down(i))))
+            box.add_widget(row)
+        if not play:
+            box.add_widget(cap("Fake players"))
+            two(act("Add 1 bot", lambda: self.dbg_add_bots(1)), act("Add 3 bots", lambda: self.dbg_add_bots(3)))
+            box.add_widget(act("Remove all bots", lambda: [self.drop(i) for i in self.dbg_bots()]))
+            box.add_widget(cap("Start the round"))
+            box.add_widget(act("Start: I'm the killer", lambda: self.dbg_start("killer"), "primary"))
+            box.add_widget(act("Start: I'm a survivor (a bot is the killer)", lambda: self.dbg_start("survivor"), "primary"))
+            box.add_widget(act("Start: random killer", lambda: self.dbg_start("random")))
+            box.add_widget(L("Bots are added automatically if there aren't enough players. A bot never moves or "
+                             "presses buttons: use the rows above for them.", 12, MUTED))
+        else:
+            box.add_widget(cap("Everyone"))
+            two(act("Down all bots", lambda: [self.dbg_toggle_down(i) for i in self.dbg_bots()
+                                              if not S["players"][i]["down"] and S["players"][i]["role"] == "surv"]),
+                act("Revive everyone", self.dbg_revive_all))
+            box.add_widget(cap("Generators"))
+            two(act("+1 repair on each", lambda: self.dbg_repair(False)),
+                act("Finish all", lambda: self.dbg_repair(True)))
+            box.add_widget(act("Reset generators", lambda: [g.update(d=0) for g in S.get("gens") or []]))
+            box.add_widget(cap("Timer and abilities"))
+            two(act("Release killer now", lambda: self.dbg_time("release")),
+                act("Match ends in 30 s", lambda: self.dbg_time("end30")))
+            two(act("Stun the killer", lambda: self.dbg_time("stun")),
+                act("Reset abilities", lambda: self.dbg_time("abilities")))
+            box.add_widget(cap("End the round"))
+            two(act("Survivors win", lambda: self.dbg_end("survivors"), "primary"),
+                act("Killer wins", lambda: self.dbg_end("killer"), "primary"))
 
     # ---------- song preview ----------
     # Opening a song file is the slow part, so every selected song is opened in the background as soon as it is
