@@ -907,6 +907,22 @@ except Exception as _e:
     HAVE_MAP, MAP_ERR = False, repr(_e)
 
 
+_LBL = {}
+
+
+def label_tex(text, size):
+    """Text texture for a map label, made once per (text, size). The map layers redraw on every pan/zoom frame, and
+    building a fresh CoreLabel texture for every dot every time was one of the main reasons the map felt laggy."""
+    t = _LBL.get((text, size))
+    if t is None:
+        if len(_LBL) > 300:
+            _LBL.clear()
+        lab = CoreLabel(text=text, font_size=size, bold=True)
+        lab.refresh()
+        t = _LBL[(text, size)] = lab.texture
+    return t
+
+
 def area_ring(a, step=10):
     """Points (lat, lon) around the edge of the play-area circle."""
     la, lo, r = a["la"], a["lo"], a["r"]
@@ -951,9 +967,7 @@ if HAVE_MAP:
                         Ellipse(pos=(x - dp(8), y - dp(8)), size=(dp(16), dp(16)))
                         Color(0, 0, 0, 1)
                         Line(circle=(x, y, dp(8)), width=dp(1.2))
-                        lab = CoreLabel(text="%s  #%d  %s" % (q["n"], p["n"], fmt_t(p["t"])), font_size=sp(13), bold=True)
-                        lab.refresh()
-                        tex = lab.texture
+                        tex = label_tex("%s  #%d  %s" % (q["n"], p["n"], fmt_t(p["t"])), sp(13))
                         Color(0, 0, 0, .7)
                         Rectangle(pos=(x + dp(10), y - tex.height / 2 - dp(2)), size=(tex.width + dp(8), tex.height + dp(4)))
                         Color(1, 1, 1, 1)
@@ -976,9 +990,7 @@ if HAVE_MAP:
                 Ellipse(pos=(x - dp(10), y - dp(10)), size=(dp(20), dp(20)))
                 Color(1, 1, 1, a)
                 Line(circle=(x, y, dp(10)), width=dp(1.6))
-                lab = CoreLabel(text=label, font_size=sp(14), bold=True)
-                lab.refresh()
-                tex = lab.texture
+                tex = label_tex(label, sp(14))
                 Color(0, 0, 0, .75 * a)
                 Rectangle(pos=(x + dp(14), y - tex.height / 2 - dp(2)), size=(tex.width + dp(8), tex.height + dp(4)))
                 Color(1, 1, 1, a)
@@ -1001,9 +1013,7 @@ if HAVE_MAP:
                     Ellipse(pos=(x - dp(8), y - dp(8)), size=(dp(16), dp(16)))
                     Color(0, 0, 0, 1)
                     Line(circle=(x, y, dp(8)), width=dp(1.2))
-                    lab = CoreLabel(text=q["label"], font_size=sp(13), bold=True)
-                    lab.refresh()
-                    tex = lab.texture
+                    tex = label_tex(q["label"], sp(13))
                     Color(0, 0, 0, .7)
                     Rectangle(pos=(x + dp(10), y - tex.height / 2 - dp(2)), size=(tex.width + dp(8), tex.height + dp(4)))
                     Color(1, 1, 1, 1)
@@ -1030,9 +1040,7 @@ if HAVE_MAP:
                     x, y = mv.get_window_xy_from(g["la"], g["lo"], mv.zoom)
                     Ellipse(pos=(x - dp(6), y - dp(6)), size=(dp(12), dp(12)))
                     txt = ("G%d  %d/%d" % (n, g.get("d", 0), GEN_STEPS)) if self.progress else ("G%d" % n)
-                    lab = CoreLabel(text=txt, font_size=sp(13), bold=True)
-                    lab.refresh()
-                    tex = lab.texture
+                    tex = label_tex(txt, sp(13))
                     Color(0, 0, 0, .7)
                     Rectangle(pos=(x + dp(10), y - tex.height / 2 - dp(2)), size=(tex.width + dp(8), tex.height + dp(4)))
                     Color(1, 1, 1, 1)
@@ -4591,14 +4599,20 @@ class TagApp(App):
 
     def svc_report(self):
         """The service's latest status, or None if it isn't reporting (never started, crashed, or killed)."""
+        now = time.time()
+        c = getattr(self, "_svc_rep", None)
+        if c and now - c[0] < .25:  # the UI tick runs 20 times a second, the service writes 4: don't hit the disk each tick
+            return c[1]
+        d = None
         try:
             with open(os.path.join(self.user_data_dir, "voicestat.json")) as f:
                 d = json.load(f)
-            if time.time() - d.get("t", 0) < 4:  # the service rewrites it four times a second
-                return d
+            if now - d.get("t", 0) >= 4:  # the service rewrites it four times a second
+                d = None
         except Exception:
-            pass
-        return None
+            d = None
+        self._svc_rep = (now, d)
+        return d
 
     def check_svc_voice(self):
         """Watch the background service: show what its voice chat is doing, and if it isn't running at all, play the
@@ -4640,6 +4654,10 @@ class TagApp(App):
         the app plays it itself (works with the screen on) and the reason is shown on screen."""
         if not self.svc:
             return
+        now = time.time()
+        if now - getattr(self, "_music_chk", 0) < .25:  # (a file stat 20 times a second is wasted work)
+            return
+        self._music_chk = now
         try:
             p = os.path.join(self.user_data_dir, "music.json")
             m = os.path.getmtime(p)
