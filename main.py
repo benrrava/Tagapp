@@ -1273,6 +1273,7 @@ class TagApp(App):
         self._gps_t0 = self._gps_kick = 0  # when GPS (re)started / last watchdog restart (local ms)
         self._gps_native_ls = None  # keeps the native location listener alive
         self._gps_n = {"plyer": 0, "native": 0}  # location callbacks received per source
+        self._lastknown = None  # (lat, lon): the phone's remembered position, used ONLY to centre maps, never as a fix
         self._gps_info = ""  # system location state read when the listeners were registered
         self._gps_errs = []  # last few GPS start-up problems, shown on screen (logcat is not always at hand)
         self.kpos = None  # latest killer-distance reading (survivors)
@@ -1805,6 +1806,8 @@ class TagApp(App):
                     try:
                         on = lm.isProviderEnabled(prov)
                         last = lm.getLastKnownLocation(prov)
+                        if last:
+                            outer._lastknown = (last.getLatitude(), last.getLongitude())
                         info.append("%s %s%s" % (prov, "on" if on else "OFF", ", last-known yes" if last else ""))
                     except Exception as e:
                         info.append("%s ?" % prov)
@@ -3051,7 +3054,9 @@ class TagApp(App):
                 self.send(t="trk", lm=self.lm)
         a = S.get("area")
         col.add_widget(cap("Play area"))
-        col.add_widget(L(self.gps_line(), 12, MUTED))
+        gl = L(self.gps_line(), 12, MUTED)
+        col.add_widget(gl)
+        Clock.schedule_interval(lambda dt: setattr(gl, "text", self.gps_line()) if gl.parent else False, 1)
         col.add_widget(L(("%d m radius, set by the host" % a["r"]) if a else "Not set - no boundary", 14, MUTED))
         if self.host:
             col.add_widget(B("Set play area on map", self.pick_area, kind="secondary"))
@@ -4182,7 +4187,8 @@ class TagApp(App):
 
     def map_view(self, area, cls=None):
         f = self.fresh_fix()
-        c = area or ({"la": f[0], "lo": f[1]} if f else None)
+        lk = self._lastknown
+        c = area or ({"la": f[0], "lo": f[1]} if f else ({"la": lk[0], "lo": lk[1]} if lk else None))
         mv = (cls or MapView)(lat=c["la"] if c else 0, lon=c["lo"] if c else 0, zoom=17 if c else 3,
                               map_source=MapSource(url=SAT_URL, cache_key="esri_sat", min_zoom=1, max_zoom=19,
                                                    image_ext="jpg", attribution="Esri World Imagery"))
